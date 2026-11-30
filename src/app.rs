@@ -96,14 +96,15 @@ impl AppController {
             pending.cancel_presentation_retry();
         }
         if self.state_mgr.active_scene_id().is_some_and(|id| {
-            let previous = self
-                .config
-                .scene(id)
-                .map(|scene| scene.target(&self.config.target));
+            let variant = self.state_mgr.active_variant_id();
             config.scene(id).is_none_or(|scene| {
-                previous != Some(scene.target(&config.target))
-                    || self.state_mgr.active_variant_id()
-                        != scene.preferred_variant().map(|variant| variant.id.as_str())
+                variant != scene.preferred_variant().map(|variant| variant.id.as_str())
+                    || self.config.scene(id).is_none_or(|previous| {
+                        previous.target(&self.config.target) != scene.target(&config.target)
+                            || !previous
+                                .desktop_monitor_ids_for(variant)
+                                .eq(scene.desktop_monitor_ids_for(variant))
+                    })
             })
         }) {
             self.state_mgr.reset_to_unknown();

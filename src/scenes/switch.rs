@@ -2,7 +2,7 @@
 //!
 //! Implements the 10-step algorithm in Section 5.1, plus Sections 5.3, 5.4, 8.2:
 //! - Non-destructive, idempotent, differential window state transitions.
-//! - Protects windows on non-target monitors (FR-05, AT-06, AT-22).
+//! - Affects only monitors with a selected window or explicit desktop selection.
 //! - Leaves unregistered windows completely untouched (AT-08).
 //! - Keeps windows shared between scenes or marked `always_visible` untouched (FR-07, AT-07).
 //! - Restores ONLY windows minimized by Kiri (`ManagedActionState::MinimizedByUs`, FR-08, AT-09, AT-23).
@@ -84,7 +84,6 @@ pub enum SwitchWarning {
 #[derive(Debug, Clone)]
 pub struct PendingVerification {
     pub scene_id: String,
-    pub target_monitor_id: String,
     pub minimized: Vec<(String, u64)>,
     pub restored: Vec<(String, u64)>,
     presentation: Option<PendingPresentation>,
@@ -94,7 +93,7 @@ pub struct PendingVerification {
 
 #[derive(Debug, Clone)]
 struct PendingPresentation {
-    windows: Vec<BoundRuntimeIdentity>,
+    windows: Vec<(BoundRuntimeIdentity, String)>,
     focus: bool,
     input_tick: u32,
 }
@@ -336,6 +335,17 @@ fn plan_scene_switch(
         }
         mon_id
     };
+    let monitor_allowed = |monitor_id: &str| {
+        if is_all_monitors {
+            connected_monitor_ids.iter().any(|id| id == monitor_id)
+        } else {
+            monitor_id == target_mon_id
+        }
+    };
+    let desktop_monitors: HashSet<_> = scene
+        .desktop_monitor_ids_for(variant_id)
+        .filter(|id| monitor_allowed(id))
+        .collect();
 
     // Step 2: Enumerate and re-validate registered windows
     let all_windows = sys.enumerate_windows_with_monitors(&monitors);
@@ -348,8 +358,7 @@ fn plan_scene_switch(
         })
     });
 
-    // First, determine which HWNDs are protected in `next_scene_id` (either belonging to `next` or `always_visible`).
-    // This guarantees common windows shared across scenes are never minimized (FR-07, AT-07).
+    // Protect scene windows on monitors that will show apps and all always-visible windows.
     let mut protected_hwnds_in_next: HashSet<u64> = HashSet::new();
     let mut resolved_bindings: Vec<(String, WindowInstance, bool, bool)> = Vec::new(); // (binding_id, win, in_next, always_visible)
     let mut claimed_hwnds: HashSet<u64> = HashSet::new();
@@ -396,6 +405,7 @@ fn plan_scene_switch(
         match resolution {
             BindingResolution::Resolved(win) => {
                 claimed_hwnds.insert(win.hwnd);
+                let in_next = in_next && !desktop_monitors.contains(win.monitor_id.as_str());
                 if in_next || binding.always_visible {
                     protected_hwnds_in_next.insert(win.hwnd);
                 }
@@ -438,70 +448,6 @@ fn plan_scene_switch(
         }
     }
 
-    // Step 3 & Step 5: Compute `to_minimize` = visible, non-iconic registered windows on target monitor(s)
-    // minus `next` scene windows minus `always_visible`, filtering out modal disabled windows (FR-17) and elevated windows.
-    let mut to_minimize: Vec<(String, WindowInstance)> = Vec::new();
-    let mut seen_minimize_hwnds: HashSet<u64> = HashSet::new();
-
-    for (binding_id, win, in_next, always_visible) in &resolved_bindings {
-        if *in_next || *always_visible || protected_hwnds_in_next.contains(&win.hwnd) {
-            continue;
-        }
-        let on_valid_monitor = if is_all_monitors {
-            connected_monitor_ids.iter().any(|m| m == &win.monitor_id)
-        } else {
-            win.monitor_id == target_mon_id
-        };
-        if !on_valid_monitor || !win.is_visible || win.is_iconic {
-            continue;
-        }
-        if !seen_minimize_hwnds.insert(win.hwnd) {
-            continue;
-        }
-
-        // Step 5 (FR-17, AT-26): Never minimize a window that is disabled (modal dialog open, e.g. order confirmation)
-        if !win.is_enabled {
-            if !preview { log_warn(
-                "switch",
-                &format!(
-                    "Skipping minimize for disabled (modal) window 0x{:X} (binding '{}', title={})",
-                    win.hwnd,
-                    binding_id,
-                    mask_title(&win.title)
-                ),
-            ); }
-            warnings.push(SwitchWarning::SkippedModalDisabledWindow {
-                binding_id: binding_id.clone(),
-                hwnd: win.hwnd,
-            });
-            continue;
-        }
-
-        if win.is_elevated {
-            if !preview { log_warn(
-                "switch",
-                &format!(
-                    "Skipping elevated window 0x{:X} (binding '{}')",
-                    win.hwnd, binding_id
-                ),
-            ); }
-            warnings.push(SwitchWarning::SkippedElevatedWindow {
-                binding_id: binding_id.clone(),
-                hwnd: win.hwnd,
-            });
-            continue;
-        }
-
-        if win.is_hung {
-            warnings.push(SwitchWarning::HungWindowDetected {
-                binding_id: binding_id.clone(),
-                hwnd: win.hwnd,
-            });
-        }
-
-        to_minimize.push((binding_id.clone(), win.clone()));
-    }
-
     // Step 4: Compute `to_restore` = windows belonging to `next` (not `always_visible`)
     // that are currently `IsIconic`. Also compute `to_bring_to_front` = windows belonging to `next`
     // that are already open (non-iconic) so they are brought above previously open/unregistered apps.
@@ -513,12 +459,7 @@ fn plan_scene_switch(
         if !*in_next || *always_visible {
             continue;
         }
-        let on_valid_monitor = if is_all_monitors {
-            connected_monitor_ids.iter().any(|m| m == &win.monitor_id)
-        } else {
-            win.monitor_id == target_mon_id
-        };
-        if !on_valid_monitor {
+        if !monitor_allowed(&win.monitor_id) {
             trace.record("presentation_candidate_skipped", || {
                 json!({
                     "binding": binding_id, "hwnd": win.hwnd,
@@ -563,7 +504,7 @@ fn plan_scene_switch(
             .filter(|a| {
                 a.binding_id == binding.id
                     && (config.launcher.restore_all_on_switch || a.is_restorable_by_scene_switch())
-                    && (is_all_monitors || a.monitor_id == target_mon_id)
+                    && (is_all_monitors || monitor_allowed(&a.monitor_id))
             })
             .cloned()
             .collect();
@@ -573,17 +514,13 @@ fn plan_scene_switch(
                 continue;
             }
             if let Some(live) = sys.query_window(action.hwnd) {
-                let on_valid_monitor = if is_all_monitors {
-                    connected_monitor_ids.iter().any(|m| m == &live.monitor_id)
-                } else {
-                    live.monitor_id == target_mon_id
-                };
                 // Verify runtime identity `(hwnd, pid, process_start_time)`, monitor attribution, and `is_iconic`
                 if live.matches_runtime_identity(
                     action.hwnd,
                     action.pid,
                     action.process_start_time,
-                ) && on_valid_monitor
+                ) && monitor_allowed(&live.monitor_id)
+                    && !desktop_monitors.contains(live.monitor_id.as_str())
                     && live.is_iconic
                 {
                     if live.is_hung {
@@ -604,6 +541,107 @@ fn plan_scene_switch(
         }
     }
 
+    // A monitor is affected only when this selection has a window there or explicitly shows the desktop.
+    let mut affected_monitors = desktop_monitors;
+    affected_monitors.extend(
+        resolved_bindings
+            .iter()
+            .filter(|(_, win, in_next, _)| {
+                *in_next && (win.is_visible || win.is_iconic) && monitor_allowed(&win.monitor_id)
+            })
+            .map(|(_, win, _, _)| win.monitor_id.as_str()),
+    );
+    affected_monitors.extend(to_restore.iter().map(|(_, win, _)| win.monitor_id.as_str()));
+    trace.record("affected_monitors", || {
+        json!(connected_monitor_ids
+            .iter()
+            .filter(|id| affected_monitors.contains(id.as_str()))
+            .collect::<Vec<_>>())
+    });
+
+    let relevant_ambiguity = |binding_id: &str, candidate_hwnds: &[u64]| {
+        config
+            .bindings
+            .iter()
+            .any(|binding| binding.id == binding_id && in_selection(binding))
+            || all_windows.iter().any(|win| {
+                affected_monitors.contains(win.monitor_id.as_str())
+                    && candidate_hwnds.contains(&win.hwnd)
+            })
+    };
+    warnings.retain(|warning| match warning {
+        SwitchWarning::AmbiguousBindingSameMonitor {
+            binding_id,
+            candidate_hwnds,
+        } => relevant_ambiguity(binding_id, candidate_hwnds),
+        SwitchWarning::AmbiguousBindingCrossMonitor {
+            binding_id,
+            target_hwnd,
+        } => relevant_ambiguity(binding_id, std::slice::from_ref(target_hwnd)),
+        _ => true,
+    });
+
+    // Minimize visible, non-iconic registered windows outside the selection on affected monitors.
+    let mut to_minimize = Vec::new();
+    let mut seen_minimize_hwnds = HashSet::new();
+    for (binding_id, win, in_next, always_visible) in &resolved_bindings {
+        if *in_next
+            || *always_visible
+            || protected_hwnds_in_next.contains(&win.hwnd)
+            || !affected_monitors.contains(win.monitor_id.as_str())
+            || !win.is_visible
+            || win.is_iconic
+            || !seen_minimize_hwnds.insert(win.hwnd)
+        {
+            continue;
+        }
+
+        // Never minimize a window that is disabled because it has a modal dialog open.
+        if !win.is_enabled {
+            if !preview {
+                log_warn(
+                    "switch",
+                    &format!(
+                        "Skipping minimize for disabled (modal) window 0x{:X} (binding '{}', title={})",
+                        win.hwnd,
+                        binding_id,
+                        mask_title(&win.title)
+                    ),
+                );
+            }
+            warnings.push(SwitchWarning::SkippedModalDisabledWindow {
+                binding_id: binding_id.clone(),
+                hwnd: win.hwnd,
+            });
+            continue;
+        }
+
+        if win.is_elevated {
+            if !preview {
+                log_warn(
+                    "switch",
+                    &format!(
+                        "Skipping elevated window 0x{:X} (binding '{}')",
+                        win.hwnd, binding_id
+                    ),
+                );
+            }
+            warnings.push(SwitchWarning::SkippedElevatedWindow {
+                binding_id: binding_id.clone(),
+                hwnd: win.hwnd,
+            });
+            continue;
+        }
+
+        if win.is_hung {
+            warnings.push(SwitchWarning::HungWindowDetected {
+                binding_id: binding_id.clone(),
+                hwnd: win.hwnd,
+            });
+        }
+        to_minimize.push((binding_id.clone(), win.clone()));
+    }
+
     if preview {
         let mut seen: HashSet<u64> = to_minimize
             .iter()
@@ -611,15 +649,24 @@ fn plan_scene_switch(
             .chain(to_restore.iter().map(|(_, win, _)| win.hwnd))
             .collect();
         unchanged.retain(|(win, _)| seen.insert(win.hwnd));
-        for (_, win, in_next, always_visible) in resolved_bindings {
+        for (_, win, in_next, always_visible) in &resolved_bindings {
             if seen.insert(win.hwnd) {
-                let reason = if always_visible { "常に表示" }
-                    else if win.is_iconic && in_next { "最小化したまま" }
-                    else if !win.is_enabled { "ダイアログを表示中" }
-                    else if win.is_elevated { "管理者権限で実行中" }
-                    else if win.is_visible && in_next { "表示を維持" }
-                    else { "現在の状態を維持" };
-                unchanged.push((win, reason));
+                let reason = if !affected_monitors.contains(win.monitor_id.as_str()) {
+                    "操作する画面の外"
+                } else if *always_visible {
+                    "常に表示"
+                } else if win.is_iconic && *in_next {
+                    "最小化したまま"
+                } else if !win.is_enabled {
+                    "ダイアログを表示中"
+                } else if win.is_elevated {
+                    "管理者権限で実行中"
+                } else if win.is_visible && *in_next {
+                    "表示を維持"
+                } else {
+                    "現在の状態を維持"
+                };
+                unchanged.push((win.clone(), reason));
             }
         }
     }
@@ -732,12 +779,15 @@ pub fn execute_scene_switch_from(
     };
     // AT-03: Reselecting the active scene can change stacking even without minimizing or restoring.
     if was_noop_same_scene {
-        let warnings = if recovery.persist_journal().is_err() {
-            vec![SwitchWarning::RecoveryJournalWriteFailed]
-        } else {
-            Vec::new()
-        };
-        trace.record("finished", || json!({"reason": "already_active"}));
+        if recovery.persist_journal().is_err() {
+            warnings.push(SwitchWarning::RecoveryJournalWriteFailed);
+        }
+        trace.record("finished", || {
+            json!({
+                "reason": "already_active",
+                "warnings": warnings.iter().map(|warning| format!("{warning:?}")).collect::<Vec<_>>(),
+            })
+        });
         return SwitchOutcome {
             was_noop_same_scene: true,
             switched: false,
@@ -753,9 +803,6 @@ pub fn execute_scene_switch_from(
 
     // Check if the current foreground window is among `to_minimize` (Section 5.4, FR-18, AT-25)
     let foreground_hwnd = sys.get_foreground_window();
-    let stays_on_target = |win: &WindowInstance, live: &WindowInstance| {
-        win.monitor_id == live.monitor_id && (target_mon_id == "ALL_MONITORS" || live.monitor_id == target_mon_id)
-    };
     trace.record("plan", || {
         json!({
             "minimize": to_minimize.iter().map(|(binding, win)| json!({
@@ -826,7 +873,7 @@ pub fn execute_scene_switch_from(
         let live = sys.query_window(win.hwnd);
         let still_iconic = live.as_ref().is_some_and(|live| {
             live.is_iconic
-                && stays_on_target(&win, live)
+                && win.monitor_id == live.monitor_id
                 && live.matches_runtime_identity(win.hwnd, win.pid, win.process_start_time)
         });
         if !still_iconic {
@@ -888,14 +935,12 @@ pub fn execute_scene_switch_from(
     // in bottom-to-top order so they appear above previously open/unregistered apps,
     // and activate the topmost window so it doesn't get obscured behind active apps.
     scene_windows.append(&mut to_bring_to_front);
-    if target_mon_id != "ALL_MONITORS" {
-        scene_windows.retain(|(win, _)| {
-            sys.query_window(win.hwnd).is_some_and(|live| {
-                stays_on_target(win, &live)
-                    && live.matches_runtime_identity(win.hwnd, win.pid, win.process_start_time)
-            })
-        });
-    }
+    scene_windows.retain(|(win, _)| {
+        sys.query_window(win.hwnd).is_some_and(|live| {
+            live.monitor_id == win.monitor_id
+                && live.matches_runtime_identity(win.hwnd, win.pid, win.process_start_time)
+        })
+    });
     scene_windows.sort_by_key(|(_, z)| std::cmp::Reverse(*z));
     let scene_windows: Vec<_> = scene_windows.iter().map(|(win, _)| win).collect();
     for win in scene_windows.iter().filter(|win| !win.is_hung) {
@@ -913,10 +958,13 @@ pub fn execute_scene_switch_from(
         .map(|input_tick| PendingPresentation {
             windows: scene_windows
                 .into_iter()
-                .map(|win| BoundRuntimeIdentity {
-                    hwnd: win.hwnd,
-                    pid: win.pid,
-                    process_start_time: win.process_start_time,
+                .map(|win| {
+                    let identity = BoundRuntimeIdentity {
+                        hwnd: win.hwnd,
+                        pid: win.pid,
+                        process_start_time: win.process_start_time,
+                    };
+                    (identity, win.monitor_id.clone())
                 })
                 .collect(),
             focus,
@@ -925,7 +973,6 @@ pub fn execute_scene_switch_from(
     if let Some(presentation) = &presentation {
         repair_scene_presentation(
             presentation,
-            &target_mon_id,
             sys,
             &trace,
             PresentationPhase::Immediate,
@@ -968,7 +1015,6 @@ pub fn execute_scene_switch_from(
         trace.flush();
         Some(PendingVerification {
             scene_id: next_scene_id.to_string(),
-            target_monitor_id: target_mon_id,
             minimized: verification_minimized,
             restored: verification_restored,
             presentation,
@@ -1169,7 +1215,6 @@ fn verify_scene_presentation(
     let presentation = pending.presentation.as_ref()?;
     let (raise_failed, failed_focus_target) = repair_scene_presentation(
         presentation,
-        &pending.target_monitor_id,
         sys,
         &pending.trace,
         PresentationPhase::Verification,
@@ -1203,7 +1248,6 @@ fn verify_scene_presentation(
 /// Correct visual stacking, and optionally retry a foreground request after the switch settles.
 fn repair_scene_presentation(
     presentation: &PendingPresentation,
-    target_monitor_id: &str,
     sys: &mut dyn WindowSystem,
     trace: &SwitchTrace,
     phase: PresentationPhase,
@@ -1226,13 +1270,13 @@ fn repair_scene_presentation(
     let windows: Vec<_> = presentation
         .windows
         .iter()
-        .filter_map(|target| {
+        .filter_map(|(target, monitor_id)| {
             live_windows.iter().find(|live| {
                 live.matches_runtime_identity(target.hwnd, target.pid, target.process_start_time)
                     && live.is_visible
                     && !live.is_iconic
                     && !live.is_hung
-                    && (target_monitor_id == "ALL_MONITORS" || live.monitor_id == target_monitor_id)
+                    && live.monitor_id == *monitor_id
             })
         })
         .collect();

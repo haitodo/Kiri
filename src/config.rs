@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -171,6 +171,9 @@ pub struct Scene {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<TargetConfig>,
+    /// Monitors that show the desktop for every variant of this scene.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desktop_monitor_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<SceneVariant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,12 +191,26 @@ impl Scene {
             .and_then(|id| self.variants.iter().find(|variant| &variant.id == id))
             .or_else(|| self.variants.first())
     }
+
+    pub fn desktop_monitor_ids_for(&self, variant_id: Option<&str>) -> impl Iterator<Item = &str> {
+        let variant = variant_id.and_then(|id| self.variants.iter().find(|variant| variant.id == id));
+        self.desktop_monitor_ids
+            .iter()
+            .chain(
+                variant
+                    .into_iter()
+                    .flat_map(|variant| &variant.desktop_monitor_ids),
+            )
+            .map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SceneVariant {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desktop_monitor_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1031,6 +1048,44 @@ mod tests {
         assert!(loaded.bindings[0].belongs_to_selection("trade", None));
         assert_eq!(fs::read(dir.join("config.v1.json")).unwrap(), bytes);
         assert_eq!(manager.import_config_from_path(&path).unwrap().0, loaded);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn version_two_configs_default_to_no_desktops_and_save_desktop_selections() {
+        let dir = temp_test_dir("scene-desktops");
+        let path = dir.join("config.json");
+        let mut legacy = AppConfig::default_initial();
+        legacy.schema_version = 2;
+        legacy.scenes[0].variants.push(SceneVariant {
+            id: "default".into(),
+            name: "Default".into(),
+            desktop_monitor_ids: Vec::new(),
+        });
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("desktop_monitor_ids"));
+        fs::write(&path, &bytes).unwrap();
+
+        let mut manager = ConfigManager::new(path);
+        let mut loaded = manager.load();
+        assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(loaded.scenes[0]
+            .desktop_monitor_ids_for(Some("default"))
+            .next()
+            .is_none());
+        assert_eq!(fs::read(dir.join("config.v2.json")).unwrap(), bytes);
+
+        loaded.scenes[0].desktop_monitor_ids.push("left".into());
+        loaded.scenes[0].variants[0]
+            .desktop_monitor_ids
+            .push("right".into());
+        manager.save(&loaded).unwrap();
+        let reloaded = manager.load();
+        assert_eq!(reloaded, loaded);
+        assert!(reloaded.scenes[0]
+            .desktop_monitor_ids_for(Some("default"))
+            .eq(["left", "right"]));
+        assert!(reloaded.scenes[0].desktop_monitor_ids_for(None).eq(["left"]));
         fs::remove_dir_all(dir).unwrap();
     }
 

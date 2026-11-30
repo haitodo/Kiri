@@ -81,11 +81,18 @@ pub(super) enum Command {
         scene: String,
         variant: Option<String>,
         candidates: Vec<String>,
+        #[serde(default)]
+        desktop_monitor_ids: Vec<String>,
     },
     RemoveFromScene {
         scene: String,
         variant: Option<String>,
         id: String,
+    },
+    RemoveDesktop {
+        scene: String,
+        variant: Option<String>,
+        monitor: String,
     },
     ShareInScene {
         scene: String,
@@ -459,9 +466,11 @@ impl Editor {
                         return Err("構成には別々の名前を付けてください。".into());
                     }
                     let id = next_variant_id(item, saved);
+                    let desktop_monitor_ids = std::mem::take(&mut item.desktop_monitor_ids);
                     item.variants.push(SceneVariant {
                         id: id.clone(),
                         name: original_name,
+                        desktop_monitor_ids,
                     });
                     for binding in &mut config.bindings {
                         if binding.belongs_to_selection(&scene, None) {
@@ -475,6 +484,7 @@ impl Editor {
                 item.variants.push(SceneVariant {
                     id: id.clone(),
                     name,
+                    desktop_monitor_ids: Vec::new(),
                 });
                 self.vm.refresh_annotations();
                 extra = json!({ "variant": id });
@@ -497,10 +507,20 @@ impl Editor {
                 scene,
                 variant,
                 candidates,
+                mut desktop_monitor_ids,
             } => {
                 let item = require_selection(&self.vm.config_draft, &scene, variant.as_deref())?;
                 let target = item.target(&self.vm.config_draft.target).clone();
                 let windows = self.live_candidates(&candidates, app)?;
+                if desktop_monitor_ids.iter().any(|id| {
+                    !self
+                        .vm
+                        .monitors
+                        .iter()
+                        .any(|monitor| &monitor.monitor_id == id)
+                }) {
+                    return Err("接続されている画面を選んでください。".into());
+                }
                 if target.monitor_policy != MonitorPolicy::AllMonitors {
                     let monitor = self.vm.target_monitor(&target);
                     if windows
@@ -509,9 +529,31 @@ impl Editor {
                     {
                         return Err("切り替える画面にあるウィンドウを選んでください。".into());
                     }
+                    if desktop_monitor_ids
+                        .iter()
+                        .any(|id| Some(id) != monitor.as_ref())
+                    {
+                        return Err("切り替える画面のデスクトップを選んでください。".into());
+                    }
                 }
                 if windows.iter().any(|win| self.ambiguous_candidate(win.hwnd)) {
                     return Err("一致する登録済みウィンドウがあります。「登録済みウィンドウを管理」から対象を確認してください。".into());
+                }
+                let item = require_scene_mut(&mut self.vm.config_draft, &scene)?;
+                if variant.is_none() {
+                    for variant in &mut item.variants {
+                        variant
+                            .desktop_monitor_ids
+                            .retain(|id| !desktop_monitor_ids.contains(id));
+                    }
+                } else {
+                    desktop_monitor_ids.retain(|id| !item.desktop_monitor_ids.contains(id));
+                }
+                let target_monitors = desktop_selection_mut(item, variant.as_deref())?;
+                for id in desktop_monitor_ids {
+                    if !target_monitors.contains(&id) {
+                        target_monitors.push(id);
+                    }
                 }
                 for win in windows {
                     self.vm
@@ -531,6 +573,14 @@ impl Editor {
                 {
                     self.detached.insert((scene, id));
                 }
+            }
+            RemoveDesktop {
+                scene,
+                variant,
+                monitor,
+            } => {
+                let item = require_scene_mut(&mut self.vm.config_draft, &scene)?;
+                desktop_selection_mut(item, variant.as_deref())?.retain(|id| id != &monitor);
             }
             ShareInScene { scene, id } => {
                 require_scene(&self.vm.config_draft, &scene)?;
@@ -694,7 +744,13 @@ impl Editor {
             item.last_variant_id = None;
         }
         let remaining = if item.variants.len() == 1 {
-            Some(item.variants.remove(0).id)
+            let remaining = item.variants.remove(0);
+            for id in remaining.desktop_monitor_ids {
+                if !item.desktop_monitor_ids.contains(&id) {
+                    item.desktop_monitor_ids.push(id);
+                }
+            }
+            Some(remaining.id)
         } else {
             None
         };
@@ -1012,6 +1068,7 @@ impl Editor {
             let (layouts, _) = self.vm.scene_layout_summary(&scene.id);
             json!({ "id": scene.id, "name": scene.name, "icon": scene.icon,
                 "pinned": scene.pinned, "layouts": layouts,
+                "desktop_monitor_ids": scene.desktop_monitor_ids,
                 "variants": scene.variants, "preferred_variant": scene.preferred_variant().map(|v| &v.id),
                 "target": scene.target, "effective_monitor": self.vm.target_monitor(scene.target(&config.target)),
                 "hotkey": self.vm.get_scene_hotkey(&scene.id).map(|(mods, key)| json!({"mods": mods, "key": key})),
@@ -1072,6 +1129,22 @@ fn require_selection<'a>(
         return Err("構成が見つかりません。".into());
     }
     Ok(scene)
+}
+
+fn desktop_selection_mut<'a>(
+    scene: &'a mut Scene,
+    variant: Option<&str>,
+) -> Result<&'a mut Vec<String>, String> {
+    if let Some(id) = variant {
+        scene
+            .variants
+            .iter_mut()
+            .find(|variant| variant.id == id)
+            .map(|variant| &mut variant.desktop_monitor_ids)
+            .ok_or_else(|| "構成が見つかりません。".into())
+    } else {
+        Ok(&mut scene.desktop_monitor_ids)
+    }
 }
 
 fn variant_name(scene: &Scene, current: Option<&str>, name: String) -> Result<String, String> {
@@ -1227,17 +1300,35 @@ mod tests {
         let old_key = candidate_key(&second);
         second.monitor_id = "MON-1-PRIMARY".into();
         app.sys = system(&second);
-        let add = |candidates| Command::AddWindows {
+        let add = |candidates, desktop_monitor_ids| Command::AddWindows {
             scene: "code".into(),
             variant: None,
             candidates,
+            desktop_monitor_ids,
         };
-        assert!(editor.edit(add(vec![first_key.clone(), old_key]), &app).is_err());
+        assert!(editor
+            .edit(add(vec![first_key.clone(), old_key], Vec::new()), &app)
+            .is_err());
         assert!(editor.vm.config_draft.bindings.is_empty());
 
         editor.refresh(&app);
-        editor.edit(add(vec![candidate_key(&second), first_key.clone(), first_key]), &app).unwrap();
+        assert!(editor
+            .edit(add(vec![first_key.clone()], vec!["offline".into()]), &app)
+            .is_err());
+        assert!(editor.vm.config_draft.bindings.is_empty());
+        editor
+            .edit(
+                add(
+                    vec![candidate_key(&second), first_key.clone(), first_key],
+                    vec!["MON-1-PRIMARY".into()],
+                ),
+                &app,
+            )
+            .unwrap();
         let state = editor.state();
+        assert!(state["scenes"].as_array().unwrap().iter().any(|scene| {
+            scene["id"] == "code" && scene["desktop_monitor_ids"] == json!(["MON-1-PRIMARY"])
+        }));
         let bindings = state["bindings"].as_array().unwrap();
         assert_eq!(bindings.len(), 2);
         assert_eq!(bindings[0]["title"], "Docs");
@@ -1322,6 +1413,17 @@ mod tests {
         app.config.bindings[0].scene_ids.push("code".into());
         let mut editor = Editor::new(&app);
         let scene = "code".to_owned();
+        editor
+            .edit(
+                Command::AddWindows {
+                    scene: scene.clone(),
+                    variant: None,
+                    candidates: Vec::new(),
+                    desktop_monitor_ids: vec!["MON-1-PRIMARY".into()],
+                },
+                &app,
+            )
+            .unwrap();
         let new_variant = editor
             .edit(
                 Command::CreateVariant {
@@ -1345,6 +1447,12 @@ mod tests {
         assert!(binding.belongs_to_selection("trade", None));
         assert!(binding.belongs_to_selection(&scene, Some(&original)));
         assert!(!binding.belongs_to_selection(&scene, Some(&codex)));
+        let item = draft.scene(&scene).unwrap();
+        assert!(item.desktop_monitor_ids.is_empty());
+        assert!(item
+            .desktop_monitor_ids_for(Some(&original))
+            .eq(["MON-1-PRIMARY"]));
+        assert_eq!(item.desktop_monitor_ids_for(Some(&codex)).next(), None);
 
         let binding_id = binding.id.clone();
         editor
@@ -1361,6 +1469,17 @@ mod tests {
         tool.scene_ids.clear();
         tool.add_to_scene(&scene, Some(&codex));
         editor.vm.config_draft.bindings.push(tool);
+        editor
+            .edit(
+                Command::AddWindows {
+                    scene: scene.clone(),
+                    variant: Some(codex.clone()),
+                    candidates: Vec::new(),
+                    desktop_monitor_ids: vec!["MON-2-TARGET".into()],
+                },
+                &app,
+            )
+            .unwrap();
         editor.save(&mut app, false).unwrap();
 
         let switched = app.switch_to_scene(
@@ -1402,7 +1521,9 @@ mod tests {
             )
             .unwrap();
         editor.save(&mut app, false).unwrap();
-        assert!(app.config.scene(&scene).unwrap().variants.is_empty());
+        let item = app.config.scene(&scene).unwrap();
+        assert!(item.variants.is_empty());
+        assert!(item.desktop_monitor_ids_for(None).eq(["MON-2-TARGET"]));
         assert!(app
             .config
             .bindings
@@ -1410,6 +1531,26 @@ mod tests {
             .all(|binding| binding.belongs_to_selection(&scene, None)));
         assert!(app.config.bindings[0].belongs_to_selection("trade", None));
         assert!(app.state_mgr.active_scene_id().is_none());
+        editor
+            .edit(
+                Command::RemoveDesktop {
+                    scene: scene.clone(),
+                    variant: None,
+                    monitor: "MON-2-TARGET".into(),
+                },
+                &app,
+            )
+            .unwrap();
+        assert_eq!(
+            editor
+                .vm
+                .config_draft
+                .scene(&scene)
+                .unwrap()
+                .desktop_monitor_ids_for(None)
+                .next(),
+            None
+        );
         fs::remove_dir_all(folder).unwrap();
     }
 

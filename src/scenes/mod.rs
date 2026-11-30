@@ -10,8 +10,8 @@ mod tests {
     use super::bindings::BindingResolver;
     use super::manager::{SceneState, SceneStateManager};
     use super::switch::{
-        execute_scene_switch, preview_scene_switch, verify_switch_results, SwitchSource,
-        SwitchWarning,
+        execute_scene_switch, execute_scene_switch_from, preview_scene_switch,
+        verify_switch_results, SwitchSource, SwitchWarning,
     };
     use crate::app::AppController;
     use crate::config::{
@@ -257,16 +257,25 @@ mod tests {
             SceneVariant {
                 id: "antigravity".into(),
                 name: "Antigravity".into(),
+                desktop_monitor_ids: Vec::new(),
             },
             SceneVariant {
                 id: "codex".into(),
                 name: "Codex".into(),
+                desktop_monitor_ids: Vec::new(),
             },
         ];
         let mut sys = FakeWindowSystem::new_dual_monitor();
         let mut vm = crate::settings::SettingsViewModel::build(&config, &sys, None);
         let left = "MON-1-PRIMARY";
         let right = "MON-2-TARGET";
+        vm.config_draft
+            .scenes
+            .iter_mut()
+            .find(|scene| scene.id == "web")
+            .unwrap()
+            .desktop_monitor_ids
+            .push(left.into());
         for (hwnd, exe, monitor, scene, variant) in [
             (
                 1,
@@ -786,7 +795,13 @@ mod tests {
 
     #[test]
     fn test_tray_hiding_app_detected_during_verification() {
-        let cfg = setup_standard_config();
+        let mut cfg = setup_standard_config();
+        cfg.scenes
+            .iter_mut()
+            .find(|scene| scene.id == "code")
+            .unwrap()
+            .desktop_monitor_ids
+            .push("MON-2-TARGET".into());
         let mut sys = FakeWindowSystem::new_dual_monitor();
         sys.add_window(make_win(
             20,
@@ -844,6 +859,14 @@ mod tests {
         });
 
         let mut sys = FakeWindowSystem::new_dual_monitor();
+        sys.add_window(make_win(
+            30,
+            300,
+            r"C:\Apps\VSCode\Code.exe",
+            "Chrome_WidgetWin_1",
+            "Visual Studio Code",
+            "MON-2-TARGET",
+        ));
         // Two identical MT5 windows on MON-2-TARGET -> AmbiguousSameMonitor (AT-10)
         sys.add_window(make_win(
             20,
@@ -1046,7 +1069,13 @@ mod tests {
 
     #[test]
     fn test_at14_hung_window_does_not_block_and_emits_warning() {
-        let cfg = setup_standard_config();
+        let mut cfg = setup_standard_config();
+        cfg.scenes
+            .iter_mut()
+            .find(|scene| scene.id == "code")
+            .unwrap()
+            .desktop_monitor_ids
+            .push("MON-2-TARGET".into());
         let mut sys = FakeWindowSystem::new_dual_monitor();
         let mut mt5 = make_win(
             20,
@@ -1143,6 +1172,143 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_unresolved_scenes_preserve_registered_windows() {
+        let mut cfg = setup_standard_config();
+        let right = "MON-2-TARGET";
+        cfg.bindings[1].match_rule.monitor_id = Some(right.into());
+        let mut sys = FakeWindowSystem::new_dual_monitor();
+        sys.add_window(make_win(
+            20,
+            200,
+            r"C:\Apps\MT5\terminal64.exe",
+            "MetaQuotes::MetaTrader::5.00",
+            "MT5",
+            right,
+        ));
+        let mut state = SceneStateManager::default();
+        let mut resolver = BindingResolver::new();
+        let path = test_journal_path("inactive_monitor");
+        let mut recovery = RecoveryManager::new(path.clone());
+
+        for policy in [MonitorPolicy::Fixed, MonitorPolicy::AllMonitors] {
+            cfg.target.monitor_policy = policy;
+            for scene in ["web", "code"] {
+                let outcome = execute_scene_switch(
+                    scene,
+                    &cfg,
+                    &mut state,
+                    &mut resolver,
+                    &mut recovery,
+                    &mut sys,
+                    None,
+                );
+                assert!(outcome.switched);
+                assert!(outcome.minimized_hwnds.is_empty());
+            }
+        }
+        assert!(sys.issued_commands.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn desktop_variant_minimizes_selected_apps_on_its_monitor_only() {
+        let mut cfg = setup_standard_config();
+        cfg.target = TargetConfig::default();
+        cfg.launcher.restore_all_on_switch = false;
+        cfg.bindings[0].add_to_scene("code", None);
+        cfg.bindings[2].always_visible = true;
+        let left = "MON-1-PRIMARY";
+        let right = "MON-2-TARGET";
+        cfg.scenes
+            .iter_mut()
+            .find(|scene| scene.id == "code")
+            .unwrap()
+            .variants = vec![
+            SceneVariant {
+                id: "desktop".into(),
+                name: "Desktop".into(),
+                desktop_monitor_ids: vec![left.into()],
+            },
+            SceneVariant {
+                id: "apps".into(),
+                name: "Apps".into(),
+                desktop_monitor_ids: Vec::new(),
+            },
+        ];
+        let mut sys = FakeWindowSystem::new_dual_monitor();
+        for (hwnd, exe, class, title, monitor) in [
+            (
+                20,
+                r"C:\Apps\MT5\terminal64.exe",
+                "MetaQuotes::MetaTrader::5.00",
+                "MT5",
+                left,
+            ),
+            (
+                30,
+                r"C:\Apps\VSCode\Code.exe",
+                "Chrome_WidgetWin_1",
+                "Visual Studio Code",
+                right,
+            ),
+            (
+                40,
+                r"C:\Apps\Shared\shared.exe",
+                "SharedClass",
+                "Shared Tool",
+                left,
+            ),
+            (
+                50,
+                r"C:\Windows\notepad.exe",
+                "Notepad",
+                "Unregistered",
+                left,
+            ),
+        ] {
+            sys.add_window(make_win(hwnd, hwnd as u32, exe, class, title, monitor));
+        }
+        let mut state = SceneStateManager::default();
+        let mut resolver = BindingResolver::new();
+        let path = test_journal_path("desktop_variant");
+        let mut recovery = RecoveryManager::new(path.clone());
+
+        let desktop = execute_scene_switch_from(
+            "code",
+            Some("desktop"),
+            &cfg,
+            &mut state,
+            &mut resolver,
+            &mut recovery,
+            &mut sys,
+            None,
+            SwitchSource::Unspecified,
+        );
+        assert_eq!(desktop.minimized_hwnds, [20]);
+        assert!(desktop.restored_hwnds.is_empty());
+        assert!(sys.query_window(20).unwrap().is_iconic);
+        for hwnd in [30, 40, 50] {
+            assert!(!sys.query_window(hwnd).unwrap().is_iconic);
+        }
+
+        // A later selection can restore the window through its recorded runtime identity.
+        let apps = execute_scene_switch_from(
+            "code",
+            Some("apps"),
+            &cfg,
+            &mut state,
+            &mut resolver,
+            &mut recovery,
+            &mut sys,
+            None,
+            SwitchSource::Unspecified,
+        );
+        assert_eq!(apps.restored_hwnds, [20]);
+        assert!(!sys.query_window(20).unwrap().is_iconic);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn test_dual_monitor_workspaces_abc_and_app_restart_reidentification() {
         let mut cfg = AppConfig::default_initial();
         // Default policy is now AllMonitors (dual-monitor coordinated switching)
@@ -1183,7 +1349,7 @@ mod tests {
         sys.add_window(make_win(103, 1003, r"C:\Apps\VSCode\Code.exe", "Chrome_WidgetWin_1", "Kiri - Visual Studio Code", "MON-1-PRIMARY"));
         // Note: all Edge windows share the same browser PID (2000) in real life!
         sys.add_window(make_win(104, 2000, r"C:\Program Files\Microsoft\Edge\msedge.exe", "Chrome_WidgetWin_1", "Portal - Microsoft Edge", "MON-1-PRIMARY"));
-        // Right monitor: Edge shared by A & B (201), Edge for C (202)
+        // Right monitor: Edge for A (201), Edge for C (202)
         sys.add_window(make_win(201, 2000, r"C:\Program Files\Microsoft\Edge\msedge.exe", "Chrome_WidgetWin_1", "MarketDocs - Microsoft Edge", "MON-2-TARGET"));
         sys.add_window(make_win(202, 2000, r"C:\Program Files\Microsoft\Edge\msedge.exe", "Chrome_WidgetWin_1", "YouTube - Microsoft Edge", "MON-2-TARGET"));
 
@@ -1201,9 +1367,8 @@ mod tests {
         vm.add_window_to_scene(&w102, "workspaceA", None);
         vm.add_window_to_scene(&w201, "workspaceA", None);
 
-        // Workspace B: Left = DevEditor(103), Right = Browser(201 shared with A -> only left monitor changes between A and B!)
+        // Workspace B: Left = DevEditor(103), right has no entry.
         vm.add_window_to_scene(&w103, "workspaceB", None);
-        vm.add_window_to_scene(&w201, "workspaceB", None);
 
         // Workspace C: Left = Edge(104), Right = Edge(202) -> both monitors change!
         vm.add_window_to_scene(&w104, "workspaceC", None);
@@ -1227,6 +1392,23 @@ mod tests {
         assert!(sys.query_window(202).unwrap().is_iconic);
 
         // 2. Switch workspaceA -> workspaceB: ONLY left monitor switches (101,102 minimized; 103 restored); right monitor 201 stays untouched!
+        let preview = preview_scene_switch(
+            "workspaceB",
+            None,
+            &cfg,
+            resolver.clone(),
+            &recovery,
+            &sys,
+            None,
+        );
+        assert_eq!(
+            preview.minimize.iter().map(|win| win.hwnd).collect::<Vec<_>>(),
+            [101, 102],
+        );
+        assert!(preview
+            .unchanged
+            .iter()
+            .any(|(win, reason)| win.hwnd == 201 && *reason == "操作する画面の外"));
         let out_b = execute_scene_switch("workspaceB", &cfg, &mut state_mgr, &mut resolver, &mut recovery, &mut sys, None);
         assert!(out_b.switched);
         assert!(sys.query_window(101).unwrap().is_iconic);

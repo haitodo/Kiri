@@ -633,10 +633,12 @@ mod tests {
             SceneVariant {
                 id: "a".into(),
                 name: "Antigravity".into(),
+                desktop_monitor_ids: Vec::new(),
             },
             SceneVariant {
                 id: "b".into(),
                 name: "Codex".into(),
+                desktop_monitor_ids: Vec::new(),
             },
         ];
         let ctx = GdiplusContext::init();
@@ -680,6 +682,7 @@ mod tests {
             scene.variants.push(SceneVariant {
                 id: name.into(),
                 name: name.into(),
+                desktop_monitor_ids: Vec::new(),
             });
         }
         let ctx = GdiplusContext::init();

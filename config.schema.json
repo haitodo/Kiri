@@ -5,6 +5,13 @@
   "type": "object",
   "required": ["schema_version", "launcher", "target", "scenes", "bindings"],
   "additionalProperties": true,
+  "$defs": {
+    "desktopMonitorIds": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    }
+  },
   "properties": {
     "verbose_title_logging": {
       "type": "boolean",
@@ -148,6 +155,10 @@
           "order": { "type": "integer" },
           "pinned": { "type": "boolean" },
           "target": { "$ref": "#/properties/target" },
+          "desktop_monitor_ids": {
+            "$ref": "#/$defs/desktopMonitorIds",
+            "description": "Monitors that show the desktop in all variants of this scene."
+          },
           "variants": {
             "type": "array",
             "items": {
@@ -155,7 +166,11 @@
               "required": ["id", "name"],
               "properties": {
                 "id": { "type": "string", "minLength": 1 },
-                "name": { "type": "string", "minLength": 1 }
+                "name": { "type": "string", "minLength": 1 },
+                "desktop_monitor_ids": {
+                  "$ref": "#/$defs/desktopMonitorIds",
+                  "description": "Additional monitors that show the desktop in this variant."
+                }
               }
             }
           },

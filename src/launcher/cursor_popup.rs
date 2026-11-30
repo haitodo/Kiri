@@ -1164,6 +1164,7 @@ mod tests {
                 .map(|name| crate::config::SceneVariant {
                     id: name.into(),
                     name: name.into(),
+                    desktop_monitor_ids: Vec::new(),
                 })
                 .collect();
             config.shortcuts = (0..14)

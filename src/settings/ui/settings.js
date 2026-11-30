@@ -49,7 +49,7 @@ const iconPaths = {
 const searchIndex = [
   { page: 'scenes', pageLabel: 'シーン', block: 'scenes-select', title: 'シーンの作成・選択', keywords: 'シーン 作成 追加 名前 アイコン 作業 切替' },
   { page: 'scenes', pageLabel: 'シーン', block: 'scene-target', title: 'シーンごとに切り替える画面', keywords: 'シーン 画面 モニター ディスプレイ 対象 切替' },
-  { page: 'scenes', pageLabel: 'シーン', block: 'scene-variants', title: 'ウィンドウ構成と登録アプリ', keywords: '構成 バリアント ウィンドウ 追加 共通 切替の影響 プレビュー' },
+  { page: 'scenes', pageLabel: 'シーン', block: 'scene-variants', title: 'ウィンドウ構成と登録アプリ', keywords: '構成 バリアント ウィンドウ デスクトップ 追加 共通 切替の影響 プレビュー' },
   { page: 'scenes', pageLabel: 'シーン', block: 'all-bindings', details: 'binding-details', title: '登録済みウィンドウを管理', keywords: '登録済み ウィンドウ 管理 共有 再起動 ルール 候補 常時表示' },
   { page: 'launcher', pageLabel: 'ランチャー', block: 'launcher-triggers', title: '固定バー・Ctrl の 2 回押し', keywords: '固定バー ctrl 二度押し 2回 呼び出し カーソル トレイ' },
   { page: 'launcher', pageLabel: 'ランチャー', block: 'launcher-monitors', title: '固定バーを表示する画面', keywords: '固定バー 画面 モニター マルチバー 複数 表示モード' },
@@ -304,6 +304,11 @@ function changeTarget(value, scene) {
 
 const missingMonitor = '対象の画面が見つかりません。接続を確認するか、別の画面を選んでください。';
 
+function outsideSceneTarget(scene, monitorId) {
+  return (scene.target || state.target).monitor_policy !== 'all_monitors'
+    && monitorId !== scene.effective_monitor;
+}
+
 function renderScenes() {
   byId('first-run').hidden = !onboarding || state.read_only;
   const byScene = new Map(state.scenes.map((scene) => [scene.id, []]));
@@ -313,7 +318,9 @@ function renderScenes() {
   byId('scene-list').replaceChildren(...state.scenes.map((scene) => {
     const isSelected = scene.id === sceneId;
     const count = byScene.get(scene.id).length;
-    const detail = scene.variants.length ? scene.variants.length + ' 構成' : count + ' ウィンドウ';
+    const desktops = scene.desktop_monitor_ids.length;
+    const detail = scene.variants.length ? scene.variants.length + ' 構成'
+      : count + ' ウィンドウ' + (desktops ? ' · ' + desktops + ' デスクトップ' : '');
     const item = button('', () => { sceneId = scene.id; redraw(); }, { focus: 'scene:' + scene.id });
     item.setAttribute('aria-pressed', String(isSelected));
     item.replaceChildren(...[
@@ -347,6 +354,7 @@ function variantTabId(variant) { return 'variant-tab-' + variant.id; }
 
 function renderVariants(scene, bindings) {
   const variant = selectedVariant(scene);
+  const desktops = new Set([...scene.desktop_monitor_ids, ...(variant?.desktop_monitor_ids || [])]);
   const tabs = byId('variant-tabs');
   const panel = byId('variant-panel');
   tabs.hidden = !variant;
@@ -364,7 +372,7 @@ function renderVariants(scene, bindings) {
     }));
     panel.setAttribute('role', 'tabpanel');
     panel.setAttribute('aria-labelledby', variantTabId(variant));
-    renderBindingList(byId('common-bindings'), bindings.filter((binding) => binding.common_scenes.includes(scene.id)), scene, null);
+    renderBindingList(byId('common-bindings'), bindings.filter((binding) => binding.common_scenes.includes(scene.id)), scene, null, desktops);
   } else {
     tabs.replaceChildren();
     panel.removeAttribute('role');
@@ -372,7 +380,7 @@ function renderVariants(scene, bindings) {
   }
   byId('scene-windows').textContent = variant ? variant.name + 'で使うウィンドウ' : 'ウィンドウ';
   const rows = variant ? bindings.filter((binding) => binding.variants[scene.id]?.includes(variant.id)) : bindings;
-  renderBindingList(byId('scene-bindings'), rows, scene, variant);
+  renderBindingList(byId('scene-bindings'), rows, scene, variant, desktops);
 }
 
 function selectVariant(scene, variant) {
@@ -381,16 +389,30 @@ function selectVariant(scene, variant) {
   byId(variantTabId(variant))?.focus({ preventScroll: true });
 }
 
-function renderBindingList(list, bindings, scene, variant) {
-  list.replaceChildren(...(bindings.length ? bindings.map((binding) => bindingRow(binding, scene, variant))
-    : [el('li', 'empty', 'ウィンドウはまだありません。')]));
+function renderBindingList(list, bindings, scene, variant, desktops) {
+  const monitorIds = (variant || scene).desktop_monitor_ids || [];
+  const rows = [
+    ...bindings.map((binding) => bindingRow(binding, scene, variant, desktops)),
+    ...monitorIds.map((id) => desktopRow(id, scene, variant)),
+  ];
+  list.replaceChildren(...(rows.length ? rows : [el('li', 'empty', 'ウィンドウやデスクトップはまだありません。')]));
 }
 
-function bindingRow(binding, scene, variant) {
+function desktopRow(id, scene, variant) {
+  const monitor = state.monitors.find((monitor) => monitor.id === id);
+  const detail = monitor ? '画面 ' + monitor.number : '未接続の画面';
+  const outside = monitor && outsideSceneTarget(scene, id);
+  const remove = button('外す', () => act('remove_desktop', { scene: scene.id, variant: variant?.id, monitor: id }, () => {
+    const add = byId(!variant && scene.variants.length ? 'add-common-windows' : 'add-windows');
+    queueMicrotask(() => add.focus({ preventScroll: true }));
+  }), { css: 'quiet sm danger-hover', edit: true, aria: detail + 'のデスクトップを' + (variant?.name || scene.name) + 'から外す' });
+  return el('li', 'row labelled-row', rowIdentity('デスクトップ', detail, 'monitor'),
+    el('div', 'actions', outside ? el('span', 'tag warn', '切り替える画面の外') : null, remove));
+}
+
+function bindingRow(binding, scene, variant, desktops) {
   const description = [binding.running ? binding.title : 'ウィンドウが見つかりません', binding.monitor_label].filter(Boolean).join(' · ');
-  const target = scene?.target || state.target;
-  const outside = scene && binding.monitor_id && target.monitor_policy !== 'all_monitors'
-    && binding.monitor_id !== scene.effective_monitor;
+  const outside = scene && binding.monitor_id && outsideSceneTarget(scene, binding.monitor_id);
   const tags = [];
   const seen = new Set();
   const pushTag = (text, tone = '') => {
@@ -403,6 +425,9 @@ function bindingRow(binding, scene, variant) {
   if (binding.always) pushTag('常に表示', 'good');
   if (binding.scenes.length > 1) pushTag('他のシーンと共有');
   if (outside) pushTag('切り替える画面の外', 'warn');
+  if (!outside && binding.running && binding.enabled && !binding.always && desktops?.has(binding.monitor_id)) {
+    pushTag('デスクトップを表示する画面', 'warn');
+  }
   for (const warning of binding.warnings) pushTag(warning, 'warn');
 
   const controls = el('div', 'actions',
@@ -777,16 +802,30 @@ async function openWindowPicker(common = false) {
     const list = el('div');
     const search = el('input');
     search.type = 'search';
-    search.placeholder = 'アプリ名・タイトル・画面番号で絞り込み…';
+    search.placeholder = '名前・タイトル・画面番号で絞り込み…';
     const normalized = (text) => text.normalize('NFKC').toLowerCase().replace(/画面\s*(\d+)/g, '画面$1');
     const rows = [];
     const chosen = [];
+    const desktops = [];
+    for (const monitor of state.monitors) {
+      const screen = '画面 ' + monitor.number;
+      const shared = scene.desktop_monitor_ids.includes(monitor.id);
+      const already = shared || variant?.desktop_monitor_ids?.includes(monitor.id);
+      const outside = outsideSceneTarget(scene, monitor.id);
+      const status = already ? (shared && variant ? 'どの構成でも使用' : '追加済み')
+        : outside ? '切り替える画面の外' : 'この画面の登録済みウィンドウを最小化';
+      const [label, box] = check('デスクトップ', false, [screen, monitor.name, status].filter(Boolean).join(' · '));
+      box.disabled = Boolean(already || outside);
+      box.value = monitor.id;
+      if (!box.disabled) desktops.push(box);
+      list.append(label);
+      rows.push({ label, monitor: normalized(screen), text: normalized(['デスクトップ', screen, monitor.name].join(' ')) });
+    }
     for (const candidate of state.candidates) {
       const binding = bindings.get(candidate.binding_id);
       const shared = binding?.common_scenes.includes(scene.id);
       const already = shared || (variant && binding?.variants[scene.id]?.includes(variant.id));
-      const blocked = candidate.blocked || (target.monitor_policy !== 'all_monitors'
-        && candidate.monitor_id !== scene.effective_monitor ? '切り替える画面の外' : null);
+      const blocked = candidate.blocked || (outsideSceneTarget(scene, candidate.monitor_id) ? '切り替える画面の外' : null);
       const status = [candidate.title, candidate.monitor, already ? (shared && variant ? 'どの構成でも使用' : '追加済み') : blocked,
         candidate.ambiguous ? '登録済みウィンドウの候補です。先に登録の候補を確認してください' : null,
         !already && candidate.scenes.some((id) => id !== scene.id) ? '他のシーンと共有' : null, ...candidate.warnings];
@@ -810,24 +849,25 @@ async function openWindowPicker(common = false) {
           /^画面\d+$/.test(word) ? row.monitor === word : row.text.includes(word));
         if (!row.label.hidden) visible++;
       }
-      summary.textContent = !rows.length ? 'ウィンドウが見つかりません。登録したいアプリを開いてから、もう一度お試しください。'
-        : visible ? '候補 ' + visible + ' 件' : '一致するウィンドウがありません。検索語を変えてください。';
+      summary.textContent = !rows.length ? '候補が見つかりません。画面の接続や開いているアプリを確認してください。'
+        : visible ? '候補 ' + visible + ' 件' : '一致する候補がありません。検索語を変えてください。';
     };
     search.addEventListener('input', filter);
     search.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.isComposing) event.preventDefault();
     });
     const updateSelection = () => {
-      const count = chosen.filter((box) => box.checked).length;
+      const count = [...chosen, ...desktops].filter((box) => box.checked).length;
       dialogSubmit.disabled = !count;
-      dialogSubmit.textContent = count ? '選択した ' + count + ' 件を追加' : '選んだウィンドウを追加';
+      dialogSubmit.textContent = count ? '選択した ' + count + ' 件を追加' : '追加';
     };
     list.addEventListener('change', updateSelection);
     const destination = variant?.name || (common ? 'どの構成でも使うウィンドウ' : '');
-    openDialog('開いているウィンドウから追加', [scene.name, destination, scopeLabel(target)].filter(Boolean).join(' ／ '),
-      [...(rows.length ? [field('アプリ名・タイトル・画面で検索', search)] : []), summary, list],
-      '選んだウィンドウを追加', () => applyDialog('add_windows', {
+    openDialog('ウィンドウ・デスクトップを追加', [scene.name, destination, scopeLabel(target)].filter(Boolean).join(' ／ '),
+      [...(rows.length ? [field('名前・タイトル・画面で検索', search)] : []), summary, list],
+      '追加', () => applyDialog('add_windows', {
         scene: scene.id, variant: variant?.id, candidates: chosen.filter((box) => box.checked).map((box) => box.value),
+        desktop_monitor_ids: desktops.filter((box) => box.checked).map((box) => box.value),
       }, () => { onboarding = false; }), { focus: rows.length ? search : undefined });
     filter();
     updateSelection();
@@ -916,7 +956,7 @@ async function inspect() {
         : el('p', '', '該当なし'));
     const warnings = result.warnings.map((warning) => el('p', 'callout warn', warning));
     const title = variant ? scene.name + ' / ' + variant.name : scene.name;
-    openDialog('「' + title + '」に切り替えると', scopeLabel(scene.target || state.target) + 'での切替の見込みです。', [
+    openDialog('「' + title + '」に切り替えると', '', [
       ...warnings,
       group('表示する', result.restore.map((window) => ({ window }))),
       group('最小化する', result.minimize.map((window) => ({ window }))),
