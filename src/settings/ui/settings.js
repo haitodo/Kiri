@@ -54,6 +54,7 @@ const searchIndex = [
   { page: 'launcher', pageLabel: 'ランチャー', block: 'launcher-triggers', title: '固定バー・Ctrl の 2 回押し', keywords: '固定バー ctrl 二度押し 2回 呼び出し カーソル トレイ' },
   { page: 'launcher', pageLabel: 'ランチャー', block: 'launcher-monitors', title: '固定バーを表示する画面', keywords: '固定バー 画面 モニター マルチバー 複数 表示モード' },
   { page: 'launcher', pageLabel: 'ランチャー', block: 'launcher-appearance', title: '固定バーの向き・開く位置', keywords: '横向き 縦向き 向き ポップアップ カーソル 位置 プレビュー 外観' },
+  { page: 'launcher', pageLabel: 'ランチャー', block: 'launcher-transparency', title: '固定バーの透過度', keywords: '透明度 半透明 背景 不透明度' },
   { page: 'launcher', pageLabel: 'ランチャー · サイズ・挙動', block: 'launcher-advanced', details: 'launcher-details', title: '固定バーの詳細設定', keywords: 'ボタン 大きさ サイズ つまみ 最大件数 手前 最前面 吸着 スナップ ホイール 一巡 位置 初期化 リセット' },
   { page: 'behavior', pageLabel: 'ウィンドウの動作', block: 'behavior-monitors', title: '切り替える画面の共通設定', keywords: '共通 画面 モニター 接続 確認 対象 選び方' },
   { page: 'behavior', pageLabel: 'ウィンドウの動作', block: 'behavior-options', title: '最小化復元・フォーカス・自動起動', keywords: '最小化 再表示 入力 フォーカス 自動起動 サインイン windows スタートアップ' },
@@ -447,8 +448,8 @@ function bindingRow(binding, scene, variant, desktops) {
   return el('li', 'row labelled-row', rowIdentity(binding.app, description), controls);
 }
 
-const launcherFields = ['show_bar','ctrl_double_tap','orientation','cursor_popup_position','button_size_dip',
-  'grip_size_dip','visible_slots','always_on_top','snap_to_edges','wheel_wrap','bar_display_mode'];
+const launcherFields = ['show_bar','ctrl_double_tap','orientation','cursor_popup_position','bar_transparency_percent',
+  'button_size_dip','grip_size_dip','visible_slots','always_on_top','snap_to_edges','wheel_wrap','bar_display_mode'];
 
 function syncVisualChoice(fieldId, value) {
   document.querySelectorAll('[data-choice-field="' + fieldId + '"]').forEach((btn) => {
@@ -456,12 +457,18 @@ function syncVisualChoice(fieldId, value) {
   });
 }
 
-function updateSliderFill(range) {
+function updateLauncherSlider(range) {
   const min = Number(range.min);
   const max = Number(range.max);
   const val = Number(range.value);
   const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
   range.style.setProperty('--pct', Math.max(0, Math.min(100, pct)) + '%');
+  const preview = byId('bar-preview');
+  if (range.dataset.rangeFor === 'button_size_dip') {
+    preview.style.setProperty('--slot', Math.min(49, Math.max(24, val)) + 'px');
+  } else if (range.dataset.rangeFor === 'bar_transparency_percent') {
+    preview.style.setProperty('--bar-opacity', String((100 - val) / 100));
+  }
 }
 
 function syncSliders() {
@@ -472,7 +479,7 @@ function syncSliders() {
     if (Number.isFinite(val)) {
       range.value = String(Math.max(Number(range.min), Math.min(Number(range.max), val)));
     }
-    updateSliderFill(range);
+    updateLauncherSlider(range);
   });
 }
 
@@ -502,7 +509,6 @@ function renderLauncher() {
       return node;
     }),
     state.overflow ? el('span', 'slot', icon('more')) : null);
-  bar.style.setProperty('--slot', (Math.min(49, Math.max(24, cfg.button_size_dip))) + 'px');
   bar.setAttribute('role', 'img');
   bar.setAttribute('aria-label', ['固定バー ' + (cfg.orientation === 'vertical' ? '縦向き' : '横向き'), ...scenes.map((s) => s.name), ...(state.overflow ? ['その他のシーン'] : [])].join('、'));
   preview.replaceChildren(bar);
@@ -1052,7 +1058,7 @@ function sendLauncher(overrideMonitors) {
   invalidLauncher = controls.some((node) => node.type === 'number' && !node.checkValidity());
   syncSliders();
   renderFooter();
-  if (invalidLauncher) { showMessage('固定バーの大きさや表示件数を、項目に表示された範囲で入力してください。'); return; }
+  if (invalidLauncher) { showMessage('固定バーの各項目に、指定された範囲の値を入力してください。'); return; }
   showMessage();
   const values = Object.fromEntries(controls.map((node) => [node.id, node.type === 'checkbox' ? node.checked
     : node.type === 'number' ? node.valueAsNumber : node.value]));
@@ -1204,22 +1210,17 @@ document.querySelectorAll('[data-range-for]').forEach((range) => {
   if (!target) return;
   range.addEventListener('input', () => {
     target.value = range.value;
-    updateSliderFill(range);
-    if (range.dataset.rangeFor === 'button_size_dip') {
-      const bar = byId('bar-preview')?.querySelector('.bar');
-      if (bar) bar.style.setProperty('--slot', Math.min(49, Math.max(24, Number(range.value))) + 'px');
-    }
+    updateLauncherSlider(range);
   });
   range.addEventListener('change', () => {
     target.value = range.value;
-    updateSliderFill(range);
     sendLauncher();
   });
   target.addEventListener('input', () => {
     const val = Number(target.value);
     if (Number.isFinite(val)) {
       range.value = String(Math.max(Number(range.min), Math.min(Number(range.max), val)));
-      updateSliderFill(range);
+      updateLauncherSlider(range);
     }
   });
 });

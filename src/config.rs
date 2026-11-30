@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub(crate) const MAX_BAR_TRANSPARENCY_PERCENT: i32 = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,6 +61,8 @@ fn default_dpi() -> u32 {
 pub struct LauncherConfig {
     #[serde(default = "default_true")]
     pub show_bar: bool,
+    #[serde(default)]
+    pub bar_transparency_percent: i32,
     #[serde(default = "default_true")]
     pub ctrl_double_tap: bool,
     #[serde(default)]
@@ -112,6 +115,7 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             show_bar: true,
+            bar_transparency_percent: 0,
             ctrl_double_tap: true,
             cursor_popup_position: CursorPopupPosition::default(),
             orientation: Orientation::Horizontal,
@@ -597,6 +601,10 @@ impl AppConfig {
 
     /// Clamps numeric launcher fields to the `config.schema.json` valid ranges.
     pub fn validate_and_clamp(&mut self) {
+        self.launcher.bar_transparency_percent = self
+            .launcher
+            .bar_transparency_percent
+            .clamp(0, MAX_BAR_TRANSPARENCY_PERCENT);
         self.launcher.button_size_dip = self.launcher.button_size_dip.clamp(20, 96);
         self.launcher.grip_size_dip = self.launcher.grip_size_dip.clamp(8, 48);
         self.launcher.visible_slots = self.launcher.visible_slots.clamp(1, 12);
@@ -1139,6 +1147,7 @@ mod tests {
             r#"{"schema_version":1,"launcher":{"orientation":"vertical"}}"#,
         ).unwrap();
         assert!(config.launcher.show_bar);
+        assert_eq!(config.launcher.bar_transparency_percent, 0);
         assert!(config.launcher.ctrl_double_tap);
         assert!(!config.launcher.wheel_wrap);
         assert_eq!(
@@ -1149,6 +1158,7 @@ mod tests {
         assert!(config.shortcuts.is_empty());
 
         config.launcher.show_bar = false;
+        config.launcher.bar_transparency_percent = 45;
         config.launcher.ctrl_double_tap = false;
         config.launcher.wheel_wrap = true;
         config.launcher.cursor_popup_position = CursorPopupPosition::BesideCursor;
@@ -1194,18 +1204,22 @@ mod tests {
     #[test]
     fn test_validate_and_clamp_enforces_schema_bounds() {
         let mut cfg = AppConfig::default();
+        cfg.launcher.bar_transparency_percent = -1;
         cfg.launcher.button_size_dip = 4;
         cfg.launcher.grip_size_dip = 120;
         cfg.launcher.visible_slots = 0;
         cfg.validate_and_clamp();
+        assert_eq!(cfg.launcher.bar_transparency_percent, 0);
         assert_eq!(cfg.launcher.button_size_dip, 20);
         assert_eq!(cfg.launcher.grip_size_dip, 48);
         assert_eq!(cfg.launcher.visible_slots, 1);
 
+        cfg.launcher.bar_transparency_percent = 100;
         cfg.launcher.button_size_dip = 999;
         cfg.launcher.grip_size_dip = 1;
         cfg.launcher.visible_slots = 50;
         cfg.validate_and_clamp();
+        assert_eq!(cfg.launcher.bar_transparency_percent, 80);
         assert_eq!(cfg.launcher.button_size_dip, 96);
         assert_eq!(cfg.launcher.grip_size_dip, 8);
         assert_eq!(cfg.launcher.visible_slots, 12);

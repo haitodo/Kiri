@@ -19,7 +19,9 @@
 //! - `std::panic::catch_unwind` at every `extern "system" fn` boundary.
 
 use crate::app::AppController;
-use crate::config::{BarDisplayMode, LauncherConfig, Orientation, RectData, Scene};
+use crate::config::{
+    BarDisplayMode, LauncherConfig, Orientation, RectData, Scene, MAX_BAR_TRANSPARENCY_PERCENT,
+};
 use crate::diagnostics::{log_error, log_info, log_warn};
 use crate::launcher::cursor_popup::{
     CursorKeyOutcome, CursorPopup, PopupAction, WM_APP_CURSOR_POPUP_ACTION,
@@ -366,6 +368,7 @@ impl LauncherBarWindow {
             let ptr = &mut *bar as *mut Self as isize;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
 
+            bar.apply_transparency();
             bar.apply_window_bounds(
                 resolved.x,
                 resolved.y,
@@ -381,9 +384,51 @@ impl LauncherBarWindow {
     }
 
     fn apply_snapshot(&mut self, snapshot: Rc<BarSnapshot>) {
+        let transparency_changed = self.snapshot.launcher_cfg.bar_transparency_percent
+            != snapshot.launcher_cfg.bar_transparency_percent;
         self.snapshot = snapshot;
         self.layout = self.snapshot.compute_layout(self.dpi);
+        if transparency_changed {
+            self.apply_transparency();
+        }
         self.invalidate();
+    }
+
+    fn apply_transparency(&self) {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
+            WS_EX_LAYERED,
+        };
+
+        let percent = self
+            .snapshot
+            .launcher_cfg
+            .bar_transparency_percent
+            .clamp(0, MAX_BAR_TRANSPARENCY_PERCENT);
+        let layered = WS_EX_LAYERED.0 as i32;
+        unsafe {
+            let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
+            if percent == 0 {
+                if style & layered != 0 {
+                    SetWindowLongW(self.hwnd, GWL_EXSTYLE, style & !layered);
+                }
+                return;
+            }
+
+            if style & layered == 0 {
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style | layered);
+            }
+            let alpha = ((255 * (100 - percent) + 50) / 100) as u8;
+            if let Err(error) = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA)
+            {
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style & !layered);
+                log_warn(
+                    "launcher",
+                    &format!("Could not set fixed bar transparency: {error}"),
+                );
+            }
+        }
     }
 
     fn invalidate(&self) {
@@ -1818,12 +1863,14 @@ unsafe extern "system" fn bar_wndproc(
         SWP_NOZORDER, WINDOWPOS, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
         WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDBLCLK, WM_NCHITTEST, WM_NCRBUTTONUP, WM_PAINT,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGED,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_STYLECHANGED, WM_STYLECHANGING, WM_TIMER,
+        WM_WINDOWPOSCHANGED,
     };
 
     let result = std::panic::catch_unwind(|| {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LauncherBarWindow;
-        if ptr.is_null() {
+        // Toggling WS_EX_LAYERED sends the style messages synchronously.
+        if ptr.is_null() || matches!(msg, WM_STYLECHANGING | WM_STYLECHANGED) {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         if msg == WM_NCHITTEST {
@@ -2503,6 +2550,62 @@ mod tests {
     use crate::platform::fake::FakeWindowSystem;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    #[test]
+    fn fixed_bar_transparency_applies_on_creation_and_updates() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetLayeredWindowAttributes, GetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED,
+        };
+
+        let snapshot = |bar_transparency_percent| {
+            Rc::new(BarSnapshot {
+                launcher_cfg: LauncherConfig {
+                    bar_transparency_percent,
+                    always_on_top: false,
+                    ..LauncherConfig::default()
+                },
+                visible_scenes: Vec::new(),
+                overflow_scenes: Vec::new(),
+                active_scene_id: None,
+                scene_state: SceneState::Unknown,
+                last_known_scene_id: None,
+                active_in_overflow: false,
+                warning_count: 0,
+            })
+        };
+        let initial = snapshot(40);
+        let layout = initial.compute_layout(96);
+        let monitor = FakeWindowSystem::new_dual_monitor().monitors.remove(0);
+        let resolved = ResolvedLauncherBar {
+            monitor_id: monitor.monitor_id,
+            x: 100,
+            y: -11900,
+            width_px: layout.width_px,
+            height_px: layout.height_px,
+            dpi: 96,
+        };
+        let mut bar = LauncherBarWindow::create_and_show(
+            HWND::default(),
+            &resolved,
+            monitor.work_area,
+            initial,
+        )
+        .unwrap();
+        let alpha = |hwnd| {
+            let mut alpha = 0;
+            unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).unwrap() };
+            alpha
+        };
+
+        assert_eq!(alpha(bar.hwnd), 153);
+        bar.apply_snapshot(snapshot(80));
+        assert_eq!(alpha(bar.hwnd), 51);
+        bar.apply_snapshot(snapshot(0));
+        let style = unsafe { GetWindowLongW(bar.hwnd, GWL_EXSTYLE) } as u32;
+        assert_eq!(style & WS_EX_LAYERED.0, 0);
+        bar.apply_snapshot(snapshot(50));
+        assert_eq!(alpha(bar.hwnd), 128);
+    }
 
     #[test]
     fn drag_reuses_the_layout_until_crossing_to_a_different_dpi() {

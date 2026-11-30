@@ -264,6 +264,17 @@
               </select>
             </div>
 
+            <div class="slider-setting" data-search-block="launcher-transparency">
+              <div class="slider-head">
+                <label for="bar_transparency_percent"><strong>固定バーの透過度</strong><small id="bar-transparency-help">値を上げると、背後のアプリやデスクトップが見えやすくなります。</small></label>
+                <div class="slider-input-wrap">
+                  <input data-edit type="number" id="bar_transparency_percent" min="0" max="80" required>
+                  <span class="unit">%</span>
+                </div>
+              </div>
+              <input data-edit type="range" class="slider" data-range-for="bar_transparency_percent" min="0" max="80" step="1" aria-label="固定バーの透過度" aria-describedby="bar-transparency-help">
+            </div>
+
             <div class="preview-stage">
               <div class="preview-stage-head">
                 <span>固定バーのプレビュー</span>

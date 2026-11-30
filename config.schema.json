@@ -38,6 +38,13 @@
           "type": "boolean",
           "default": true
         },
+        "bar_transparency_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 80,
+          "default": 0,
+          "description": "Transparency of the fixed launcher bars as a percentage."
+        },
         "ctrl_double_tap": {
           "type": "boolean",
           "default": true

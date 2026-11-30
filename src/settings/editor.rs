@@ -3,6 +3,7 @@ use crate::app::AppController;
 use crate::config::{
     AppConfig, BarDisplayMode, CursorPopupPosition, LauncherConfig, MonitorPolicy, Orientation,
     Scene, SceneVariant, Shortcut, TargetConfig, TitleRule, TitleRuleType, WindowBinding,
+    MAX_BAR_TRANSPARENCY_PERCENT,
 };
 use crate::diagnostics::executable_name;
 use crate::launcher::paint::{is_builtin_icon, BUILTIN_ICONS};
@@ -179,6 +180,7 @@ pub(super) enum FileKind {
 #[derive(Deserialize)]
 pub(super) struct LauncherOptions {
     show_bar: bool,
+    bar_transparency_percent: i32,
     ctrl_double_tap: bool,
     cursor_popup_position: CursorPopupPosition,
     orientation: Orientation,
@@ -196,6 +198,11 @@ pub(super) struct LauncherOptions {
 
 impl LauncherOptions {
     fn apply(self, launcher: &mut LauncherConfig) -> Result<(), String> {
+        if !(0..=MAX_BAR_TRANSPARENCY_PERCENT).contains(&self.bar_transparency_percent) {
+            return Err(format!(
+                "固定バーの透過度は 0〜{MAX_BAR_TRANSPARENCY_PERCENT}% の範囲で入力してください。"
+            ));
+        }
         if !(20..=96).contains(&self.button_size_dip)
             || !(8..=48).contains(&self.grip_size_dip)
             || !(1..=12).contains(&self.visible_slots)
@@ -206,6 +213,7 @@ impl LauncherOptions {
             );
         }
         launcher.show_bar = self.show_bar;
+        launcher.bar_transparency_percent = self.bar_transparency_percent;
         launcher.ctrl_double_tap = self.ctrl_double_tap;
         launcher.cursor_popup_position = self.cursor_popup_position;
         launcher.orientation = self.orientation;
@@ -1563,6 +1571,7 @@ mod tests {
                 Command::Launcher {
                     values: LauncherOptions {
                         show_bar: true,
+                        bar_transparency_percent: 0,
                         ctrl_double_tap: true,
                         cursor_popup_position: CursorPopupPosition::SceneCentered,
                         orientation: Orientation::Horizontal,
@@ -1586,6 +1595,7 @@ mod tests {
                 Command::Launcher {
                     values: LauncherOptions {
                         show_bar: true,
+                        bar_transparency_percent: 0,
                         ctrl_double_tap: true,
                         cursor_popup_position: CursorPopupPosition::SceneCentered,
                         orientation: Orientation::Horizontal,

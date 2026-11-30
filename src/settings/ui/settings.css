@@ -1191,6 +1191,7 @@ input.switch:disabled { opacity: 0.45; cursor: default; }
 
 .bar {
   display: inline-flex;
+  opacity: var(--bar-opacity, 1);
   flex-wrap: wrap;
   gap: 4px;
   align-items: center;
