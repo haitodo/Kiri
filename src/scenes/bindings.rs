@@ -3,7 +3,7 @@
 //!
 //! Implements all 11 rules of Section 4.2 and Section 4.3 of spec.md:
 //! 1. Re-validates existing `(hwnd, pid, process_start_time)` for live windows.
-//! 2. Re-matches via normalized `exe_path`, `window_class`, `title_rule`, and `aumid` when HWND is gone.
+//! 2. Re-matches via executable identity, `window_class`, `title_rule`, and `aumid` when HWND is gone.
 //! 3. Never guesses when multiple windows match on the target monitor (`AmbiguousSameMonitor`).
 //! 4. Never uses PID, HWND, or title alone as a permanent identifier.
 //! 5. Evaluates only top-level unowned candidate windows.
@@ -11,7 +11,7 @@
 //! 7. Cloaked / other virtual desktop / own windows are excluded by `WindowSystem`.
 //! 8. Even if only 1 candidate is on `target_monitor`, if another monitor has a window matching the same rule
 //!    and no explicit `instance_hint` disambiguates it, returns `AmbiguousCrossMonitor` for confirmation.
-//! 9. Normalizes `exe_path` case-insensitively and checks `aumid` for packaged apps.
+//! 9. Compares `exe_path` case-insensitively across WindowsApps package updates and checks `aumid` when set.
 //! 10. Supports `any` / `exact` / `prefix` / `contains` / `regex` title rules.
 
 use crate::config::{TitleRule, TitleRuleType, WindowBinding, WindowMatch};
@@ -91,6 +91,99 @@ pub fn exe_paths_equal(a: &str, b: &str) -> bool {
     })
 }
 
+/// Compare window executables, allowing an installed WindowsApps package to change version.
+pub fn executable_matches(a: &str, b: &str) -> bool {
+    if exe_paths_equal(a, b) {
+        return true;
+    }
+
+    let Some((a_before_version, a_after_version)) = split_windowsapps_version(a) else {
+        return false;
+    };
+    let Some((b_before_version, b_after_version)) = split_windowsapps_version(b) else {
+        return false;
+    };
+    exe_paths_equal(a_before_version, b_before_version)
+        && exe_paths_equal(a_after_version, b_after_version)
+}
+
+/// Return the parts of an absolute WindowsApps executable path on either side of its package version.
+fn split_windowsapps_version(path: &str) -> Option<(&str, &str)> {
+    const SEPARATORS: [char; 2] = ['\\', '/'];
+
+    let path = path.trim();
+    let (drive, after_drive) = path.split_once(SEPARATORS)?;
+    if !matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+        return None;
+    }
+
+    let mut root_len = drive.len() + 1;
+    let mut components = after_drive.split(SEPARATORS);
+    loop {
+        let component = components.next()?;
+        if !valid_windows_path_component(component) {
+            return None;
+        }
+        root_len += component.len() + 1;
+        if component.eq_ignore_ascii_case("WindowsApps") {
+            break;
+        }
+    }
+
+    let (package, exe) = path.get(root_len..)?.split_once(SEPARATORS)?;
+    if !exe.split(SEPARATORS).all(valid_windows_path_component) {
+        return None;
+    }
+
+    let mut parts = package.split('_');
+    let name = parts.next()?;
+    let version = parts.next()?;
+    let architecture = parts.next()?;
+    let resource = parts.next()?;
+    let publisher = parts.next()?;
+    if parts.next().is_some()
+        || !(3..=50).contains(&name.len())
+        || !valid_package_name_chars(name)
+        || !valid_package_version(version)
+        || !["x86", "x64", "arm", "arm64", "neutral", "x86a64"]
+            .iter()
+            .any(|arch| architecture.eq_ignore_ascii_case(arch))
+        || resource.len() > 30
+        || !(resource == "~" || valid_package_name_chars(resource))
+        || publisher.len() != 13
+        || !publisher.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+
+    let version_start = root_len + name.len() + 1;
+    Some((
+        &path[..version_start],
+        &path[version_start + version.len()..],
+    ))
+}
+
+fn valid_windows_path_component(component: &str) -> bool {
+    !component.is_empty()
+        && !component.ends_with(['.', ' '])
+        && !component.contains(|ch: char| ch.is_control() || "<>:\"|?*".contains(ch))
+}
+
+fn valid_package_name_chars(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+fn valid_package_version(version: &str) -> bool {
+    let mut components = version.split('.');
+    (0..4).all(|_| {
+        components.next().is_some_and(|component| {
+            component.bytes().all(|byte| byte.is_ascii_digit()) && component.parse::<u16>().is_ok()
+        })
+    }) && components.next().is_none()
+}
+
 /// Evaluate whether a `TitleRule` matches a window title (with compiled regex caching).
 pub fn matches_title_rule(rule: &TitleRule, title: &str) -> bool {
     match rule.rule_type {
@@ -143,7 +236,7 @@ pub fn matches_window_rule(rule: &WindowMatch, win: &WindowInstance) -> bool {
         }
     }
 
-    if !rule.exe_path.is_empty() && !exe_paths_equal(&rule.exe_path, &win.exe_path) {
+    if !rule.exe_path.is_empty() && !executable_matches(&rule.exe_path, &win.exe_path) {
         return false;
     }
 
@@ -236,7 +329,7 @@ impl BindingResolver {
                     !claimed_hwnds.contains(&w.hwnd)
                         && w.matches_runtime_identity(h_hwnd, h_pid, h_start)
                         && (binding.match_rule.exe_path.is_empty()
-                            || exe_paths_equal(&binding.match_rule.exe_path, &w.exe_path))
+                            || executable_matches(&binding.match_rule.exe_path, &w.exe_path))
                 }) {
                     self.bind_explicit(&binding.id, live);
                     if live.monitor_id == target_monitor_id {
@@ -366,7 +459,7 @@ impl BindingResolver {
                     !claimed_hwnds.contains(&w.hwnd)
                         && w.matches_runtime_identity(h_hwnd, h_pid, h_start)
                         && (binding.match_rule.exe_path.is_empty()
-                            || exe_paths_equal(&binding.match_rule.exe_path, &w.exe_path))
+                            || executable_matches(&binding.match_rule.exe_path, &w.exe_path))
                 }) {
                     self.bind_explicit(&binding.id, live);
                     return BindingResolution::Resolved(live.clone());

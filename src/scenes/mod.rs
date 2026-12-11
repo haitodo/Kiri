@@ -7,7 +7,7 @@ pub mod switch;
 
 #[cfg(test)]
 mod tests {
-    use super::bindings::BindingResolver;
+    use super::bindings::{matches_window_rule, BindingResolution, BindingResolver};
     use super::manager::{SceneState, SceneStateManager};
     use super::switch::{
         execute_scene_switch, execute_scene_switch_from, preview_scene_switch,
@@ -15,8 +15,8 @@ mod tests {
     };
     use crate::app::AppController;
     use crate::config::{
-        AppConfig, ConfigManager, MonitorPolicy, RectData, Scene, SceneVariant, TargetConfig,
-        TitleRule, WindowBinding, WindowMatch,
+        AppConfig, ConfigManager, InstanceHint, MonitorPolicy, RectData, Scene, SceneVariant,
+        TargetConfig, TitleRule, WindowBinding, WindowMatch,
     };
     use crate::platform::fake::FakeWindowSystem;
     use crate::platform::hooks::{MinimizeEvent, MinimizeEventKind};
@@ -1009,6 +1009,181 @@ mod tests {
         assert!(!sys.query_window(20).unwrap().is_iconic);
 
         let _ = std::fs::remove_file(jpath);
+    }
+
+    #[test]
+    fn packaged_app_stays_in_the_scene_after_an_update_replaces_its_window() {
+        let (binding, original, mut updated) = codex_package_update();
+        updated.is_iconic = true;
+
+        for policy in [MonitorPolicy::Fixed, MonitorPolicy::AllMonitors] {
+            let mut cfg = setup_standard_config();
+            cfg.target.monitor_policy = policy;
+            cfg.launcher.restore_all_on_switch = true;
+            cfg.bindings = vec![binding.clone()];
+            let mut sys = FakeWindowSystem::new_dual_monitor();
+            sys.add_window(updated.clone());
+            let mut resolver = BindingResolver::new();
+            resolver.bind_explicit(&binding.id, &original);
+            let mut recovery = RecoveryManager::new(test_journal_path("package-update"));
+
+            let outcome = execute_scene_switch(
+                "code",
+                &cfg,
+                &mut SceneStateManager::new(None),
+                &mut resolver,
+                &mut recovery,
+                &mut sys,
+                None,
+            );
+
+            assert_eq!(outcome.restored_hwnds, vec![updated.hwnd], "{policy:?}");
+            assert!(!sys.query_window(updated.hwnd).unwrap().is_iconic);
+            let identity = resolver.cached_identity(&binding.id).unwrap();
+            assert!(updated.matches_runtime_identity(
+                identity.hwnd,
+                identity.pid,
+                identity.process_start_time
+            ));
+        }
+    }
+
+    #[test]
+    fn package_version_matching_keeps_executable_and_window_constraints() {
+        let (binding, _, updated) = codex_package_update();
+        let rule = binding.match_rule;
+        assert!(matches_window_rule(&rule, &updated));
+        let mut alternate_path_spelling = updated.clone();
+        alternate_path_spelling.exe_path = updated.exe_path.to_ascii_lowercase().replace('\\', "/");
+        assert!(matches_window_rule(&rule, &alternate_path_spelling));
+
+        for (component, different) in [
+            ("OpenAI.Codex", "Other.Codex"),
+            ("2p2nqsd0c76g0", "2p2nqsd0c76g1"),
+            ("_x64_", "_arm64_"),
+            ("_x64__", "_x64_resource_"),
+            ("Program Files", "OtherVolume"),
+            (r"app\ChatGPT.exe", r"tools\ChatGPT.exe"),
+            ("ChatGPT.exe", "Other.exe"),
+            ("26.1201.5006.0", "26.1201.5006"),
+            ("26.1201.5006.0", "26.1201.5006.latest"),
+        ] {
+            let mut candidate = updated.clone();
+            candidate.exe_path = updated.exe_path.replace(component, different);
+            assert!(!matches_window_rule(&rule, &candidate), "{different}");
+        }
+
+        for (component, different) in [
+            ("WindowsApps", "Apps"),
+            ("WindowsApps", "WindowsAppsBackup"),
+            ("app", r"app\..\app"),
+        ] {
+            let mut rule = rule.clone();
+            rule.exe_path = rule.exe_path.replace(component, different);
+            let mut candidate = updated.clone();
+            candidate.exe_path = updated.exe_path.replace(component, different);
+            assert!(!matches_window_rule(&rule, &candidate), "{different}");
+        }
+
+        let wrong_class = WindowMatch {
+            window_class: "OtherWindow".into(),
+            ..rule.clone()
+        };
+        let wrong_title = WindowMatch {
+            title_rule: TitleRule::exact("Other conversation"),
+            ..rule.clone()
+        };
+        let missing_aumid = WindowMatch {
+            aumid: Some("OpenAI.Codex!App".into()),
+            ..rule
+        };
+        for mismatching_rule in [wrong_class, wrong_title, missing_aumid] {
+            assert!(!matches_window_rule(&mismatching_rule, &updated));
+        }
+    }
+
+    #[test]
+    fn updated_package_windows_still_require_an_unambiguous_match_on_the_pinned_monitor() {
+        let (binding, _, updated) = codex_package_update();
+        let target = &updated.monitor_id;
+        let other_monitor = "MON-1-PRIMARY".to_string();
+        let connected = [target.clone(), other_monitor.clone()];
+        let mut other = updated.clone();
+        other.hwnd += 1;
+        other.monitor_id = other_monitor;
+        let other_monitor_only = std::slice::from_ref(&other);
+        let mut resolver = BindingResolver::new();
+
+        assert_eq!(
+            resolver.resolve_binding(&binding, other_monitor_only, target),
+            BindingResolution::NotFound
+        );
+        assert_eq!(
+            resolver.resolve_binding_multi_monitor(
+                &binding,
+                other_monitor_only,
+                &connected,
+                &Default::default(),
+            ),
+            BindingResolution::NotFound
+        );
+
+        other.monitor_id.clone_from(target);
+        let candidates = [updated.clone(), other];
+        assert_eq!(
+            resolver.resolve_binding(&binding, &candidates, target),
+            BindingResolution::AmbiguousSameMonitor(candidates.to_vec())
+        );
+        assert_eq!(
+            resolver.resolve_binding_multi_monitor(
+                &binding,
+                &candidates,
+                &connected,
+                &Default::default(),
+            ),
+            BindingResolution::AmbiguousSameMonitor(candidates.to_vec())
+        );
+    }
+
+    fn codex_package_update() -> (WindowBinding, WindowInstance, WindowInstance) {
+        let original = make_win(
+            70,
+            700,
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            "Chrome_WidgetWin_1",
+            "First conversation",
+            "MON-2-TARGET",
+        );
+        let updated = make_win(
+            71,
+            701,
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            &original.window_class,
+            "New conversation",
+            &original.monitor_id,
+        );
+        let binding = WindowBinding {
+            id: "codex".into(),
+            match_rule: WindowMatch {
+                exe_path: original.exe_path.clone(),
+                window_class: original.window_class.clone(),
+                title_rule: TitleRule::any(),
+                aumid: None,
+                monitor_id: Some(original.monitor_id.clone()),
+            },
+            instance_hint: Some(InstanceHint {
+                last_hwnd: Some(original.hwnd),
+                last_pid: Some(original.pid),
+                last_start_time: Some(original.process_start_time),
+                last_monitor_id: Some(original.monitor_id.clone()),
+                disambiguator: Some("confirmed_target_monitor".into()),
+            }),
+            scene_ids: vec!["code".into()],
+            scene_variants: Default::default(),
+            always_visible: false,
+            enabled: true,
+        };
+        (binding, original, updated)
     }
 
     #[test]

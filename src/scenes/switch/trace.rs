@@ -4,7 +4,7 @@ use crate::diagnostics::{
 };
 use crate::platform::{FocusRequest, ShowCmd, WindowInstance, WindowRaise, WindowSystem};
 use crate::scenes::bindings::{
-    exe_paths_equal, matches_title_rule, matches_window_rule, BindingResolution,
+    executable_matches, matches_title_rule, matches_window_rule, BindingResolution,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -285,14 +285,15 @@ pub(super) fn binding_event(
             windows
                 .iter()
                 .filter(|win| {
-                    !rule.exe_path.is_empty() && exe_paths_equal(&rule.exe_path, &win.exe_path)
+                    !rule.exe_path.is_empty() && executable_matches(&rule.exe_path, &win.exe_path)
                         || !rule.window_class.is_empty() && rule.window_class == win.window_class
                 })
                 .take(12)
                 .map(|win| {
                     let mut state = window_state(win);
                     state["exe_matches"] = json!(
-                        rule.exe_path.is_empty() || exe_paths_equal(&rule.exe_path, &win.exe_path)
+                        rule.exe_path.is_empty()
+                            || executable_matches(&rule.exe_path, &win.exe_path)
                     );
                     state["class_matches"] = json!(
                         rule.window_class.is_empty() || rule.window_class == win.window_class

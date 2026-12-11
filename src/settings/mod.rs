@@ -11,7 +11,7 @@ use crate::config::{
 };
 use crate::platform::{MonitorInfoData, WindowInstance, WindowSystem};
 use crate::scenes::bindings::{
-    evaluate_registration_warnings, exe_paths_equal, extract_smart_title_keyword,
+    evaluate_registration_warnings, executable_matches, extract_smart_title_keyword,
     suggest_safe_title_rule, RegistrationWarning,
 };
 use std::collections::HashSet;
@@ -155,13 +155,13 @@ impl SettingsViewModel {
             .iter()
             .filter(|r| {
                 r.instance.monitor_id == win.monitor_id
-                    && exe_paths_equal(&r.instance.exe_path, &win.exe_path)
+                    && executable_matches(&r.instance.exe_path, &win.exe_path)
             })
             .count();
 
         let existing_same_exe_on_mon = self.config_draft.bindings.iter().any(|b| {
             b.enabled
-                && exe_paths_equal(&b.match_rule.exe_path, &win.exe_path)
+                && executable_matches(&b.match_rule.exe_path, &win.exe_path)
                 && (b.match_rule.monitor_id.as_deref() == Some(win.monitor_id.as_str())
                     || b.instance_hint
                         .as_ref()
@@ -361,7 +361,7 @@ impl SettingsViewModel {
         for other in &mut self.config_draft.bindings {
             if other.enabled
                 && other.match_rule.title_rule.rule_type == TitleRuleType::Any
-                && exe_paths_equal(&other.match_rule.exe_path, &win.exe_path)
+                && executable_matches(&other.match_rule.exe_path, &win.exe_path)
                 && other.match_rule.monitor_id.as_deref() == Some(win.monitor_id.as_str())
             {
                 if let Some(other_hwnd) = other.instance_hint.as_ref().and_then(|h| h.last_hwnd) {
