@@ -50,11 +50,10 @@ pub mod colors {
 }
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::COLORREF;
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
-    FillRect, SelectObject, HBRUSH, HDC, HGDIOBJ, SRCCOPY,
+    CreateSolidBrush, DeleteObject, HBRUSH, HDC, HGDIOBJ,
 };
 #[cfg(windows)]
 use windows::Win32::Graphics::GdiPlus::{
@@ -136,7 +135,6 @@ impl GdiplusContext {
 pub struct GdiThemeCache {
     pub(super) app_icons: AppIconCache,
     pub gdiplus: GdiplusContext,
-    pub bg_brush: HBRUSH,
     pub border_brush: HBRUSH,
     pub btn_hover_brush: HBRUSH,
     pub btn_active_brush: HBRUSH,
@@ -157,7 +155,6 @@ impl GdiThemeCache {
             Self {
                 app_icons: AppIconCache::default(),
                 gdiplus,
-                bg_brush: CreateSolidBrush(rgb(24, 26, 31)),
                 border_brush: CreateSolidBrush(rgb(52, 57, 68)),
                 btn_hover_brush: CreateSolidBrush(rgb(42, 46, 56)),
                 btn_active_brush: CreateSolidBrush(rgb(33, 76, 138)),
@@ -256,7 +253,6 @@ impl Drop for GdiThemeCache {
                     let _ = GdipDisposeImage(img);
                 }
             }
-            let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
             let _ = DeleteObject(HGDIOBJ(self.border_brush.0));
             let _ = DeleteObject(HGDIOBJ(self.btn_hover_brush.0));
             let _ = DeleteObject(HGDIOBJ(self.btn_active_brush.0));
@@ -390,23 +386,8 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
     let dpi = state.layout.dpi;
     theme.ensure_dpi(dpi);
 
-    let mem_dc = CreateCompatibleDC(Some(hdc));
-    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-    let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
-
-    let full_rc = RECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-
-    // 1. Dark background base (clipped to rounded region on window)
-    FillRect(mem_dc, &full_rc, theme.bg_brush);
-
-    // 2. Render rounded container border, rounded buttons, vector icons, grip dots, overflow dots, and warning indicator
     let mut graphics: *mut GpGraphics = std::ptr::null_mut();
-    if GdipCreateFromHDC(mem_dc, &mut graphics) == GpOk && !graphics.is_null() {
+    if GdipCreateFromHDC(hdc, &mut graphics) == GpOk && !graphics.is_null() {
         let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
         let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
 
@@ -427,7 +408,7 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
             0xFF21242C,
             0xFF15171C,
         );
-        // The antialiased border sits just inside the native rounded window region.
+        // Keep the stroke inside the rounded silhouette.
         let inset = stroke / 2.0;
         draw_rounded_rect_border_gdiplus(
             graphics,
@@ -533,12 +514,6 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
 
         let _ = GdipDeleteGraphics(graphics);
     }
-
-    let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
-
-    let _ = SelectObject(mem_dc, old_bmp);
-    let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
-    let _ = DeleteDC(mem_dc);
 }
 
 #[cfg(windows)]
@@ -783,13 +758,7 @@ pub(super) unsafe fn draw_scene_icon_in_square(
     color: u32,
     app_icon: Option<&AppIconSource>,
 ) {
-    if theme.app_icons.draw(
-        graphics,
-        app_icon,
-        square.X,
-        square.Y,
-        square.Width.round() as i32,
-    ) {
+    if theme.app_icons.draw(graphics, app_icon, square) {
         return;
     }
 

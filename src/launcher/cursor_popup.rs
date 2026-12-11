@@ -17,8 +17,7 @@ use std::sync::Once;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateRoundRectRgn, DeleteObject, EndPaint, InvalidateRect,
-    ScreenToClient, SetWindowRgn, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::SetScrollInfo;
@@ -341,7 +340,7 @@ impl CursorPopup {
                 });
             });
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 class,
                 w!("Kiri ランチャー"),
                 WS_POPUP | WS_VSCROLL,
@@ -423,7 +422,9 @@ impl CursorPopup {
         self.pending_action = None;
         self.window_width = width;
 
-        let mut corner_radius = 0;
+        let corner_radius = dip_to_px(CORNER_RADIUS_DIP, self.dpi)
+            .min(width / 2)
+            .min(height / 2);
         unsafe {
             SetScrollInfo(
                 self.hwnd,
@@ -439,18 +440,6 @@ impl CursorPopup {
                 },
                 false,
             );
-            let radius = dip_to_px(CORNER_RADIUS_DIP, self.dpi)
-                .min(width / 2)
-                .min(height / 2);
-            let diameter = radius * 2;
-            let region = CreateRoundRectRgn(0, 0, width, height, diameter, diameter);
-            if !region.is_invalid() {
-                if SetWindowRgn(self.hwnd, Some(region), false) != 0 {
-                    corner_radius = radius;
-                } else {
-                    let _ = DeleteObject(region.into());
-                }
-            }
             SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -782,6 +771,11 @@ unsafe extern "system" fn window_proc(
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_DPICHANGED => return LRESULT(0),
+            WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN => {
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return result;
+            }
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN
             | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_TIMER | WM_MOUSEWHEEL | WM_VSCROLL
             | WM_PAINT | WM_SETTINGCHANGE => {}
@@ -1057,9 +1051,9 @@ unsafe extern "system" fn window_proc(
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                popup.paint(hdc);
+                let _ = BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
+                let _ = popup.paint();
             }
             _ => {}
         }
@@ -1207,6 +1201,7 @@ mod tests {
             };
             GetScrollInfo(popup.hwnd, SB_VERT, &mut scrollbar).unwrap();
             assert_eq!(scrollbar.nPos, popup.scroll);
+            assert!(popup.paint());
             let initial_scroll = popup.scroll;
             assert_eq!(popup.wheel_steps(-120, cursor), 1);
             assert_eq!(popup.scroll, initial_scroll);

@@ -4,6 +4,8 @@ pub(crate) mod app_icons;
 #[cfg(windows)]
 mod cursor_popup;
 pub mod input;
+#[cfg(windows)]
+mod layered_frame;
 pub mod menu;
 pub mod overflow;
 pub mod paint;

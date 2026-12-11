@@ -681,7 +681,9 @@ impl SettingsWindow {
                     let index = path.split('?').next()?.parse().ok()?;
                     let window = Self::get(icon_owner)?;
                     let icon = window.editor.try_borrow().ok()?.as_ref()?.representative_icon(index)?;
-                    window.app_icons.try_borrow_mut().ok()?.png_stream(&icon, 32)
+                    // Match the 17 CSS-pixel artwork at this window's DPI.
+                    let size = (17 * GetDpiForWindow(window.hwnd).max(96)).div_ceil(96);
+                    window.app_icons.try_borrow_mut().ok()?.png_stream(&icon, size as i32)
                 });
                 let response = if let Some(stream) = app_icon {
                     environment.CreateWebResourceResponse(

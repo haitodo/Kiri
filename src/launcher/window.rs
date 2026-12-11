@@ -34,6 +34,8 @@ use crate::launcher::menu::{show_context_menu, MenuCommand};
 use crate::launcher::overflow::{OverflowPopup, WM_APP_OVERFLOW_SELECT};
 use crate::launcher::app_icons::LauncherIcons;
 #[cfg(windows)]
+use crate::launcher::layered_frame::LayeredFrame;
+#[cfg(windows)]
 use crate::launcher::paint::{paint_launcher, GdiThemeCache, GdiplusContext, PaintState, DOCK_CORNER_RADIUS_DIP};
 use crate::launcher::topmost_guard::{
     inspect_topmost_status, raise_launcher_to_topmost, GuardDecision, TopmostGuard,
@@ -264,7 +266,7 @@ impl LauncherBarWindow {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, LoadCursorW, RegisterClassW, SetWindowLongPtrW, ShowWindow, CS_DBLCLKS,
             CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SW_SHOWNOACTIVATE, WNDCLASSW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         };
 
         static REGISTER_BAR_ONCE: Once = Once::new();
@@ -286,7 +288,7 @@ impl LauncherBarWindow {
                 let _ = RegisterClassW(&wc);
             });
 
-            let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
             if snapshot.launcher_cfg.always_on_top {
                 ex_style |= WS_EX_TOPMOST;
             }
@@ -372,7 +374,6 @@ impl LauncherBarWindow {
             let ptr = &mut *bar as *mut Self as isize;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
 
-            bar.apply_transparency();
             bar.apply_window_bounds(
                 resolved.x,
                 resolved.y,
@@ -388,51 +389,46 @@ impl LauncherBarWindow {
     }
 
     fn apply_snapshot(&mut self, snapshot: Rc<BarSnapshot>) {
-        let transparency_changed = self.snapshot.launcher_cfg.bar_transparency_percent
-            != snapshot.launcher_cfg.bar_transparency_percent;
         self.snapshot = snapshot;
         self.layout = self.snapshot.compute_layout(self.dpi);
-        if transparency_changed {
-            self.apply_transparency();
-        }
         self.invalidate();
     }
 
-    fn apply_transparency(&self) {
-        use windows::Win32::Foundation::COLORREF;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
-            WS_EX_LAYERED,
-        };
-
+    fn opacity(&self) -> u8 {
         let percent = self
             .snapshot
             .launcher_cfg
             .bar_transparency_percent
             .clamp(0, MAX_BAR_TRANSPARENCY_PERCENT);
-        let layered = WS_EX_LAYERED.0 as i32;
-        unsafe {
-            let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
-            if percent == 0 {
-                if style & layered != 0 {
-                    SetWindowLongW(self.hwnd, GWL_EXSTYLE, style & !layered);
-                }
-                return;
-            }
+        ((255 * (100 - percent) + 50) / 100) as u8
+    }
 
-            if style & layered == 0 {
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style | layered);
-            }
-            let alpha = ((255 * (100 - percent) + 50) / 100) as u8;
-            if let Err(error) = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA)
-            {
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style & !layered);
-                log_warn(
-                    "launcher",
-                    &format!("Could not set fixed bar transparency: {error}"),
-                );
-            }
-        }
+    unsafe fn paint(&mut self) -> bool {
+        let Some(frame) = LayeredFrame::new(
+            self.layout.width_px,
+            self.layout.height_px,
+            crate::launcher::paint::colors::BG_ARGB,
+        ) else {
+            return false;
+        };
+        let state = PaintState {
+            layout: &self.layout,
+            app_icons: &self.snapshot.app_icons,
+            scene_state: &self.snapshot.scene_state,
+            last_known_scene_id: self.snapshot.last_known_scene_id.as_deref(),
+            active_in_overflow: self.snapshot.active_in_overflow,
+            hovered: &self.hovered,
+            pressed: &self.pressed,
+            has_warnings: self.snapshot.warning_count > 0,
+        };
+        paint_launcher(frame.dc, &mut self.theme, &state);
+        frame
+            .present(
+                self.hwnd,
+                dip_to_px(DOCK_CORNER_RADIUS_DIP, self.dpi),
+                self.opacity(),
+            )
+            .is_ok()
     }
 
     fn invalidate(&self) {
@@ -451,9 +447,7 @@ impl LauncherBarWindow {
     }
 
     fn apply_window_bounds(&mut self, x: i32, y: i32, w: i32, h: i32) {
-        use windows::Win32::Graphics::Gdi::{
-            CreateRoundRectRgn, DeleteObject, InvalidateRect, SetWindowRgn, HGDIOBJ,
-        };
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
         use windows::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
         };
@@ -467,14 +461,9 @@ impl LauncherBarWindow {
         } else {
             HWND_NOTOPMOST
         };
-        let diameter = dip_to_px(DOCK_CORNER_RADIUS_DIP * 2, self.dpi);
         self.applying_bounds = true;
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(z_hwnd), x, y, w, h, SWP_NOACTIVATE);
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diameter, diameter);
-            if !rgn.is_invalid() && SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
-                let _ = DeleteObject(HGDIOBJ(rgn.0));
-            }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
         self.applying_bounds = false;
@@ -1873,7 +1862,6 @@ unsafe extern "system" fn bar_wndproc(
 
     let result = std::panic::catch_unwind(|| {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LauncherBarWindow;
-        // Toggling WS_EX_LAYERED sends the style messages synchronously.
         if ptr.is_null() || matches!(msg, WM_STYLECHANGING | WM_STYLECHANGED) {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
@@ -2519,19 +2507,9 @@ unsafe extern "system" fn bar_wndproc(
 
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let paint_state = PaintState {
-                    layout: &bar.layout,
-                    app_icons: &bar.snapshot.app_icons,
-                    scene_state: &bar.snapshot.scene_state,
-                    last_known_scene_id: bar.snapshot.last_known_scene_id.as_deref(),
-                    active_in_overflow: bar.snapshot.active_in_overflow,
-                    hovered: &bar.hovered,
-                    pressed: &bar.pressed,
-                    has_warnings: bar.snapshot.warning_count > 0,
-                };
-                paint_launcher(hdc, &mut bar.theme, &paint_state);
+                let _ = BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
+                let _ = bar.paint();
                 LRESULT(0)
             }
 
@@ -2560,10 +2538,6 @@ mod tests {
 
     #[test]
     fn fixed_bar_transparency_applies_on_creation_and_updates() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetLayeredWindowAttributes, GetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED,
-        };
-
         let snapshot = |bar_transparency_percent| {
             Rc::new(BarSnapshot {
                 app_icons: Rc::new(LauncherIcons::default()),
@@ -2599,20 +2573,13 @@ mod tests {
             initial,
         )
         .unwrap();
-        let alpha = |hwnd| {
-            let mut alpha = 0;
-            unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).unwrap() };
-            alpha
-        };
-
-        assert_eq!(alpha(bar.hwnd), 153);
-        bar.apply_snapshot(snapshot(80));
-        assert_eq!(alpha(bar.hwnd), 51);
-        bar.apply_snapshot(snapshot(0));
-        let style = unsafe { GetWindowLongW(bar.hwnd, GWL_EXSTYLE) } as u32;
-        assert_eq!(style & WS_EX_LAYERED.0, 0);
-        bar.apply_snapshot(snapshot(50));
-        assert_eq!(alpha(bar.hwnd), 128);
+        assert_eq!(bar.opacity(), 153);
+        assert!(unsafe { bar.paint() });
+        for (percent, alpha) in [(80, 51), (0, 255), (50, 128)] {
+            bar.apply_snapshot(snapshot(percent));
+            assert_eq!(bar.opacity(), alpha);
+            assert!(unsafe { bar.paint() });
+        }
     }
 
     #[test]

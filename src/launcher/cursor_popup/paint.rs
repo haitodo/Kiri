@@ -2,18 +2,18 @@
 
 use super::{win_rect, CursorPopup, Hit, CORNER_RADIUS_DIP};
 use crate::config::{RectData, ShortcutKind};
+use crate::launcher::layered_frame::LayeredFrame;
 use crate::launcher::paint::draw_scene_icon_in_square;
 use crate::platform::monitors::dip_to_px;
 use crate::platform::windows::apps_use_dark_theme;
 use std::ptr::null_mut;
 use windows::core::w;
-use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Foundation::{COLORREF, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, FillRect, GetStockObject, SelectObject, SetBkMode, SetDCBrushColor, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DC_BRUSH, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
+    CreateFontW, DeleteObject, DrawTextW, GetStockObject, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
     DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
+    FF_DONTCARE, FW_NORMAL, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::Graphics::GdiPlus::{
     DashCapRound, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC,
@@ -24,6 +24,8 @@ use windows::Win32::Graphics::GdiPlus::{
     InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound, Ok as GpOk, PointF, RectF,
     SmoothingModeAntiAlias, UnitPixel,
 };
+
+use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, PRF_NONCLIENT, WM_PRINT};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PopupPalette {
@@ -114,38 +116,34 @@ impl Drop for PopupFonts {
 }
 
 impl CursorPopup {
-    pub(super) unsafe fn paint(&mut self, hdc: HDC) {
-        if self.width <= 0 || self.height <= 0 {
-            return;
-        }
-        let dc = CreateCompatibleDC(Some(hdc));
-        let bitmap = CreateCompatibleBitmap(hdc, self.width, self.height);
-        let buffered = !dc.is_invalid() && !bitmap.is_invalid();
-        let target = if buffered { dc } else { hdc };
-        let old_bitmap = if buffered {
-            SelectObject(dc, bitmap.into())
-        } else {
-            HGDIOBJ::default()
+    pub(super) unsafe fn paint(&mut self) -> bool {
+        let Some(layer) = LayeredFrame::new(self.window_width, self.height, self.palette.surface)
+        else {
+            return false;
         };
-
         let frame = RectData {
             right: self.window_width,
             bottom: self.height,
             ..Default::default()
         };
-        let _ = SetDCBrushColor(target, colorref(self.palette.surface));
-        FillRect(target, &win_rect(frame), HBRUSH(GetStockObject(DC_BRUSH).0));
-        if let Some(canvas) = Canvas::new(target) {
+        if let Some(canvas) = Canvas::new(layer.dc) {
             self.paint_shapes(&canvas, frame);
         }
-        self.paint_labels(target);
+        self.paint_labels(layer.dc);
 
-        if buffered {
-            let _ = BitBlt(hdc, 0, 0, self.width, self.height, Some(dc), 0, 0, SRCCOPY);
-            let _ = SelectObject(dc, old_bitmap);
+        // Ask Win32 to paint the standard scrollbar into the same surface.
+        if self.width < self.window_width {
+            DefWindowProcW(
+                self.hwnd,
+                WM_PRINT,
+                WPARAM(layer.dc.0 as usize),
+                LPARAM(PRF_NONCLIENT as isize),
+            );
         }
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(dc);
+
+        layer
+            .present(self.hwnd, dip_to_px(CORNER_RADIUS_DIP, self.dpi), 255)
+            .is_ok()
     }
 
     unsafe fn paint_shapes(&mut self, canvas: &Canvas, frame: RectData) {

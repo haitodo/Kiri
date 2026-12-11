@@ -11,6 +11,8 @@
 use crate::config::{RectData, Scene};
 use crate::launcher::app_icons::LauncherIcons;
 use crate::launcher::input::CORNER_RADIUS_DIP;
+#[cfg(windows)]
+use crate::launcher::layered_frame::LayeredFrame;
 use crate::launcher::paint::{
     colors, draw_rounded_rect_border_gdiplus, draw_scene_icon, draw_variant_badge,
     fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
@@ -136,8 +138,8 @@ impl OverflowPopup {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, LoadCursorW, RegisterClassW, SetWindowLongPtrW, CS_DROPSHADOW,
-            CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, WNDCLASSW, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         };
 
         static REGISTER_ONCE: Once = Once::new();
@@ -176,7 +178,7 @@ impl OverflowPopup {
             });
 
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 class_name,
                 w!(""),
                 WS_POPUP,
@@ -235,9 +237,7 @@ impl OverflowPopup {
         dpi: u32,
         app_icons: Rc<LauncherIcons>,
     ) {
-        use windows::Win32::Graphics::Gdi::{
-            CreateRoundRectRgn, DeleteObject, InvalidateRect, SetWindowRgn, HGDIOBJ,
-        };
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
         use windows::Win32::UI::WindowsAndMessaging::{
             SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNOACTIVATE,
         };
@@ -284,11 +284,6 @@ impl OverflowPopup {
                 rc.height(),
                 SWP_NOACTIVATE,
             );
-            let diameter = dip_to_px(CORNER_RADIUS_DIP * 2, self.dpi);
-            let rgn = CreateRoundRectRgn(0, 0, rc.width() + 1, rc.height() + 1, diameter, diameter);
-            if !rgn.is_invalid() && SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
-                let _ = DeleteObject(HGDIOBJ(rgn.0));
-            }
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             // Fallback outside-close timer while popup is open
@@ -351,10 +346,9 @@ unsafe extern "system" fn overflow_wndproc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::{COLORREF, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-        DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect, SelectObject, SetBkMode,
-        SetTextColor, DEFAULT_GUI_FONT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-        DT_SINGLELINE, DT_VCENTER, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+        BeginPaint, DrawTextW, EndPaint, GetStockObject, InvalidateRect, SelectObject,
+        SetBkMode, SetTextColor, DEFAULT_GUI_FONT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+        DT_SINGLELINE, DT_VCENTER, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::Graphics::GdiPlus::{
         GdipCreateFromHDC, GdipDeleteGraphics, GdipSetInterpolationMode, GdipSetSmoothingMode,
@@ -604,15 +598,17 @@ unsafe extern "system" fn overflow_wndproc(
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
                 let mut client_rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client_rc);
                 let w = (client_rc.right - client_rc.left).max(1);
                 let h = (client_rc.bottom - client_rc.top).max(1);
 
-                let mem_dc = CreateCompatibleDC(Some(hdc));
-                let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-                let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
+                let Some(frame) = LayeredFrame::new(w, h, colors::BG_ARGB) else {
+                    return LRESULT(0);
+                };
+                let mem_dc = frame.dc;
                 let font_obj = if !popup.font.0.is_null() {
                     HGDIOBJ(popup.font.0)
                 } else {
@@ -620,7 +616,6 @@ unsafe extern "system" fn overflow_wndproc(
                 };
                 let old_font = SelectObject(mem_dc, font_obj);
 
-                FillRect(mem_dc, &client_rc, popup.theme.bg_brush);
                 let _ = SetBkMode(mem_dc, TRANSPARENT);
 
                 let pad = dip_to_px(POPUP_PAD_DIP, popup.dpi);
@@ -811,12 +806,8 @@ unsafe extern "system" fn overflow_wndproc(
                     }
                 }
 
-                let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
                 let _ = SelectObject(mem_dc, old_font);
-                let _ = SelectObject(mem_dc, old_bmp);
-                let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
-                let _ = DeleteDC(mem_dc);
-                let _ = EndPaint(hwnd, &ps);
+                let _ = frame.present(hwnd, dip_to_px(CORNER_RADIUS_DIP, popup.dpi), 255);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

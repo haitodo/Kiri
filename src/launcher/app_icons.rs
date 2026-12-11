@@ -66,16 +66,17 @@ mod native {
     };
     use windows::Win32::Graphics::GdiPlus::{
         GdipCreateBitmapFromHICON, GdipCreateBitmapFromScan0, GdipDisposeImage, GdipDrawImageRect,
-        GdipSaveImageToStream, GpGraphics, GpImage, Ok as GpOk,
+        GdipGetImageHeight, GdipGetImageWidth, GdipSaveImageToStream, GpGraphics, GpImage,
+        Ok as GpOk, RectF,
     };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, IStream, COINIT_APARTMENTTHREADED, STREAM_SEEK_SET,
     };
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SHCreateItemFromParsingName, SHCreateMemStream, SHDefExtractIconW,
-        SIIGBF_ICONONLY,
+        SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
     #[derive(Default)]
     pub(crate) struct LauncherIcons {
@@ -137,14 +138,27 @@ mod native {
             &mut self,
             graphics: *mut GpGraphics,
             source: Option<&AppIconSource>,
-            x: f32,
-            y: f32,
-            size: i32,
+            square: RectF,
         ) -> bool {
             let Some(source) = source else { return false };
-            self.image(source, size).is_some_and(|image| {
-                GdipDrawImageRect(graphics, image.bitmap, x, y, size as f32, size as f32) == GpOk
-            })
+            self.image(source, square.Width.ceil() as i32)
+                .is_some_and(|image| {
+                    let mut width = 0;
+                    let mut height = 0;
+                    if GdipGetImageWidth(image.bitmap, &mut width) != GpOk
+                        || GdipGetImageHeight(image.bitmap, &mut height) != GpOk
+                        || width == 0
+                        || height == 0
+                    {
+                        return false;
+                    }
+                    let scale = (square.Width / width as f32).min(square.Height / height as f32);
+                    let width = width as f32 * scale;
+                    let height = height as f32 * scale;
+                    let x = square.X + (square.Width - width) / 2.0;
+                    let y = square.Y + (square.Height - height) / 2.0;
+                    GdipDrawImageRect(graphics, image.bitmap, x, y, width, height) == GpOk
+                })
         }
 
         pub(crate) fn png_stream(&mut self, source: &AppIconSource, size: i32) -> Option<IStream> {
@@ -164,20 +178,22 @@ mod native {
         }
 
         unsafe fn image(&mut self, source: &AppIconSource, size: i32) -> Option<&AppImage> {
-            let key = (source.clone(), size);
+            // Reuse larger sources across nearby display sizes and let the renderer downsample.
+            let source_size = (size.clamp(1, 128) as u32 * 2).next_power_of_two().max(48) as i32;
+            let key = (source.clone(), source_size);
             if self.images.len() >= 128 && !self.images.contains_key(&key) {
                 self.images.clear();
             }
             self.images
                 .entry(key)
-                .or_insert_with(|| load_bitmap(source, size))
+                .or_insert_with(|| load_bitmap(source, source_size))
                 .as_ref()
         }
     }
 
     struct AppImage {
         bitmap: *mut GpImage,
-        // GdipCreateBitmapFromScan0 borrows the shell image pixels for the bitmap's lifetime.
+        // GdipCreateBitmapFromScan0 borrows the pixels for the bitmap's lifetime.
         _pixels: Option<Vec<u8>>,
     }
 
@@ -190,25 +206,14 @@ mod native {
     }
 
     unsafe fn load_bitmap(source: &AppIconSource, size: i32) -> Option<AppImage> {
-        let exe = match source {
-            AppIconSource::Executable(exe) => executable_icon(exe, size),
-            AppIconSource::Packaged { aumid, exe } => {
-                if let Some(image) = packaged_image(aumid, size) {
-                    return Some(image);
-                }
-                exe.as_deref().and_then(|exe| executable_icon(exe, size))
-            }
-        }?;
-        let mut bitmap = null_mut();
-        let status = GdipCreateBitmapFromHICON(exe, &mut bitmap);
-        let _ = DestroyIcon(exe);
-        (status == GpOk && !bitmap.is_null()).then(|| AppImage {
-            bitmap: bitmap.cast(),
-            _pixels: None,
-        })
+        match source {
+            AppIconSource::Executable(exe) => executable_image(exe, size),
+            AppIconSource::Packaged { aumid, exe } => packaged_image(aumid, size)
+                .or_else(|| executable_image(exe.as_deref()?, size)),
+        }
     }
 
-    unsafe fn executable_icon(exe: &str, size: i32) -> Option<HICON> {
+    unsafe fn executable_image(exe: &str, size: i32) -> Option<AppImage> {
         if !std::path::Path::new(exe).is_absolute() || exe.contains('\0') {
             return None;
         }
@@ -221,7 +226,33 @@ mod native {
             None,
             size as u32,
         );
-        (!icon.0.is_null()).then_some(icon)
+        if icon.0.is_null() {
+            return None;
+        }
+        let image = copy_icon(icon);
+        let _ = DestroyIcon(icon);
+        image
+    }
+
+    unsafe fn copy_icon(icon: HICON) -> Option<AppImage> {
+        let mut info = ICONINFO::default();
+        if GetIconInfo(icon, &mut info).is_ok() {
+            // GDI+ conversion can reduce a 32-bit icon's alpha to a binary mask.
+            let image = copy_bitmap(info.hbmColor);
+            let _ = DeleteObject(info.hbmColor.into());
+            let _ = DeleteObject(info.hbmMask.into());
+            if image.is_some() {
+                return image;
+            }
+        }
+
+        // Older icons carry transparency in the mask instead of the color bitmap.
+        let mut bitmap = null_mut();
+        let status = GdipCreateBitmapFromHICON(icon, &mut bitmap);
+        (status == GpOk && !bitmap.is_null()).then(|| AppImage {
+            bitmap: bitmap.cast(),
+            _pixels: None,
+        })
     }
 
     unsafe fn packaged_image(aumid: &str, size: i32) -> Option<AppImage> {
@@ -239,14 +270,17 @@ mod native {
         let path = HSTRING::from(format!(r"shell:AppsFolder\{aumid}"));
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&path, None).ok()?;
         let bitmap = factory
-            .GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY)
+            .GetImage(
+                SIZE { cx: size, cy: size },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
             .ok()?;
-        let image = copy_shell_bitmap(bitmap);
+        let image = copy_bitmap(bitmap);
         let _ = DeleteObject(bitmap.into());
         image
     }
 
-    unsafe fn copy_shell_bitmap(bitmap: HBITMAP) -> Option<AppImage> {
+    unsafe fn copy_bitmap(bitmap: HBITMAP) -> Option<AppImage> {
         let mut details = BITMAP::default();
         let len = std::mem::size_of::<BITMAP>() as i32;
         if GetObjectW(
@@ -258,7 +292,7 @@ mod native {
             return None;
         }
         let (width, height) = (details.bmWidth, details.bmHeight);
-        if width <= 0 || height <= 0 {
+        if width <= 0 || height <= 0 || details.bmBitsPixel != 32 {
             return None;
         }
         let stride = width.checked_mul(4)?;
@@ -289,10 +323,10 @@ mod native {
             DIB_RGB_COLORS,
         );
         let _ = DeleteDC(dc);
-        if rows != height {
+        if rows != height || !pixels.chunks_exact(4).any(|pixel| pixel[3] != 0) {
             return None;
         }
-        // The shell provides straight BGRA bytes. Preserve their alpha on the layered fan.
+        // Preserve the original straight BGRA channels for drawing and PNG encoding.
         const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
         let mut image = null_mut();
         let status = GdipCreateBitmapFromScan0(
@@ -313,6 +347,33 @@ mod native {
     mod tests {
         use super::*;
         use crate::launcher::paint::GdiplusContext;
+        use windows::Win32::Graphics::GdiPlus::GdipBitmapGetPixel;
+
+        #[test]
+        fn app_icon_keeps_the_larger_source_and_its_partial_alpha() {
+            let _gdiplus = GdiplusContext::init();
+            let source = AppIconSource::Executable(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("logo/icon.ico")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            );
+            let mut cache = AppIconCache::default();
+            let image = unsafe { cache.image(&source, 26) }.expect("Kiri app icon");
+            let mut width = 0;
+            let mut height = 0;
+            unsafe {
+                assert_eq!(GdipGetImageWidth(image.bitmap, &mut width), GpOk);
+                assert_eq!(GdipGetImageHeight(image.bitmap, &mut height), GpOk);
+                assert!(width >= 52 && height >= 52);
+                assert!((0..height as i32).any(|y| (0..width as i32).any(|x| {
+                    let mut pixel = 0;
+                    GdipBitmapGetPixel(image.bitmap.cast(), x, y, &mut pixel) == GpOk
+                        && (1..255).contains(&(pixel >> 24))
+                })));
+            }
+        }
 
         #[test]
         fn executable_icon_can_be_served_as_png_and_missing_resource_uses_fallback() {
