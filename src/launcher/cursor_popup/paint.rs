@@ -3,7 +3,7 @@
 use super::{win_rect, CursorPopup, Hit, CORNER_RADIUS_DIP};
 use crate::config::{RectData, ShortcutKind};
 use crate::launcher::layered_frame::LayeredFrame;
-use crate::launcher::paint::draw_scene_icon_in_square;
+use crate::launcher::paint::{draw_scene_icon_in_square, draw_scene_warning_dot, draw_variant_badge};
 use crate::platform::monitors::dip_to_px;
 use crate::platform::windows::apps_use_dark_theme;
 use std::ptr::null_mut;
@@ -204,18 +204,18 @@ impl CursorPopup {
                 0xFF00_0000 | if active { palette.accent } else { palette.text },
                 self.app_icons.for_scene(scene),
             );
+            let has_warning = self.warning_scene_ids.contains(&scene.id);
+            if has_warning {
+                draw_scene_warning_dot(canvas.graphics, rect, self.dpi);
+            }
             if scene.variants.len() > 1 {
                 let badge_color = 0xB800_0000 | if active { palette.accent } else { palette.muted };
                 let badge_rect = RectData {
+                    right: rect.right - if has_warning { px(9) } else { 0 },
                     bottom: rect.top + px(11),
                     ..rect
                 };
-                crate::launcher::paint::draw_variant_badge(
-                    canvas.graphics,
-                    badge_rect,
-                    badge_color,
-                    self.dpi,
-                );
+                draw_variant_badge(canvas.graphics, badge_rect, badge_color, self.dpi);
             }
         }
 

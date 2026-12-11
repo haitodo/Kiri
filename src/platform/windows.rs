@@ -67,11 +67,12 @@ impl Win32WindowSystem {
         *self.cached_monitors.borrow_mut() = monitors.clone();
         monitors
     }
-}
 
-#[cfg(windows)]
-impl WindowSystem for Win32WindowSystem {
-    fn enumerate_windows_with_monitors(&self, monitors: &[MonitorInfoData]) -> Vec<WindowInstance> {
+    #[cfg(windows)]
+    fn enumerate_candidate_windows(
+        &self,
+        monitors: &[MonitorInfoData],
+    ) -> (Vec<WindowInstance>, bool) {
         use windows::core::BOOL;
         use windows::Win32::Foundation::{HWND, LPARAM};
         use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
@@ -108,11 +109,21 @@ impl WindowSystem for Win32WindowSystem {
             results: Vec::with_capacity(32),
         };
 
-        unsafe {
-            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut EnumCtx<'_> as isize));
-        }
+        let result =
+            unsafe { EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut EnumCtx<'_> as isize)) };
+        (ctx.results, result.is_ok())
+    }
+}
 
-        ctx.results
+#[cfg(windows)]
+impl WindowSystem for Win32WindowSystem {
+    fn enumerate_windows_with_monitors(&self, monitors: &[MonitorInfoData]) -> Vec<WindowInstance> {
+        self.enumerate_candidate_windows(monitors).0
+    }
+
+    fn enumerate_windows_for_matching(&self) -> Option<Vec<WindowInstance>> {
+        let (windows, complete) = self.enumerate_candidate_windows(&[]);
+        complete.then_some(windows)
     }
 
     fn query_window(&self, hwnd_val: u64) -> Option<WindowInstance> {
@@ -478,6 +489,10 @@ unsafe fn window_monitor(
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
+
+    if monitors.is_empty() {
+        return None;
+    }
 
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,

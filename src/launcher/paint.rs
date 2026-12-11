@@ -15,7 +15,7 @@ use crate::launcher::app_icons::{AppIconCache, AppIconSource, LauncherIcons};
 use crate::launcher::input::{HitTarget, LauncherLayout};
 use crate::platform::monitors::dip_to_px;
 use crate::scenes::manager::SceneState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(super) const DOCK_CORNER_RADIUS_DIP: i32 = 12;
@@ -271,7 +271,7 @@ pub struct PaintState<'a> {
     pub active_in_overflow: bool,
     pub hovered: &'a HitTarget,
     pub pressed: &'a HitTarget,
-    pub has_warnings: bool,
+    pub warning_scene_ids: &'a HashSet<String>,
 }
 
 #[cfg(windows)]
@@ -489,6 +489,9 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
                 dpi,
                 state.app_icons.for_scene(&slot.scene),
             );
+            if state.warning_scene_ids.contains(&slot.scene.id) {
+                draw_scene_warning_dot(graphics, slot.rect, dpi);
+            }
             if slot.scene.variants.len() > 1 {
                 draw_dock_variant_marks(
                     graphics,
@@ -505,11 +508,6 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
         if let Some(ref ov_rect) = state.layout.overflow_button_rect {
             let is_active = state.active_in_overflow;
             draw_overflow_dots_gdiplus(graphics, ov_rect, is_active, dpi);
-        }
-
-        // Warning indicator dot
-        if state.has_warnings {
-            draw_warn_dot_gdiplus(graphics, w, dpi);
         }
 
         let _ = GdipDeleteGraphics(graphics);
@@ -1088,11 +1086,11 @@ unsafe fn draw_overflow_dots_gdiplus(
 }
 
 #[cfg(windows)]
-unsafe fn draw_warn_dot_gdiplus(graphics: *mut GpGraphics, w: i32, dpi: u32) {
+pub(super) unsafe fn draw_scene_warning_dot(graphics: *mut GpGraphics, rect: RectData, dpi: u32) {
     let r = (2.5 * dpi as f32 / 96.0).max(2.0);
     let pad = (4.0 * dpi as f32 / 96.0).max(3.0);
-    let cx = w as f32 - pad - r;
-    let cy = pad + r;
+    let cx = rect.right as f32 - pad - r;
+    let cy = rect.top as f32 + pad + r;
 
     let mut brush: *mut GpSolidFill = std::ptr::null_mut();
     if GdipCreateSolidFill(0xFFF0A028, &mut brush) == GpOk {
@@ -1112,6 +1110,44 @@ unsafe fn draw_warn_dot_gdiplus(graphics: *mut GpGraphics, w: i32, dpi: u32) {
 #[cfg(windows)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warning_dots_are_drawn_on_the_affected_scene_buttons() {
+        use crate::config::AppConfig;
+        use crate::launcher::layered_frame::LayeredFrame;
+        use windows::Win32::Graphics::Gdi::GetPixel;
+
+        let mut config = AppConfig::default_initial();
+        let app_icons = LauncherIcons::from_config(&config);
+        let warning_scene_ids = HashSet::from(["trade".into(), "code".into()]);
+        let mut theme = GdiThemeCache::new(96);
+        let orange = COLORREF(0x0028_A0F0);
+
+        for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+            config.launcher.orientation = orientation;
+            let layout = LauncherLayout::compute(&config.launcher, &config.scenes, false, 96);
+            let state = PaintState {
+                layout: &layout,
+                app_icons: &app_icons,
+                scene_state: &SceneState::Unknown,
+                last_known_scene_id: None,
+                active_in_overflow: false,
+                hovered: &HitTarget::None,
+                pressed: &HitTarget::None,
+                warning_scene_ids: &warning_scene_ids,
+            };
+            unsafe {
+                let frame = LayeredFrame::new(layout.width_px, layout.height_px, colors::BG_ARGB)
+                    .unwrap();
+                paint_launcher(frame.dc, &mut theme, &state);
+                for (index, slot) in layout.scene_buttons.iter().enumerate() {
+                    let pixel = GetPixel(frame.dc, slot.rect.right - 7, slot.rect.top + 6);
+                    assert_eq!(pixel == orange, index < 2, "scene {}", slot.scene.id);
+                }
+                assert_ne!(GetPixel(frame.dc, layout.width_px - 7, 6), orange);
+            }
+        }
+    }
 
     #[test]
     fn test_gdiplus_context_and_theme_cache() {
@@ -1170,7 +1206,7 @@ mod tests {
                 draw_dock_grip(graphics, &rect, Orientation::Vertical, true, scale);
                 draw_overflow_dots_gdiplus(graphics, &rect, true, dpi);
                 draw_overflow_dots_gdiplus(graphics, &rect, false, dpi);
-                draw_warn_dot_gdiplus(graphics, w, dpi);
+                draw_scene_warning_dot(graphics, rect, dpi);
 
                 let _ = GdipDeleteGraphics(graphics);
                 let _ = SelectObject(hdc, old_bmp);

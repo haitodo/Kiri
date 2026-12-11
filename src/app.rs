@@ -26,6 +26,7 @@ use crate::scenes::switch::{
     execute_scene_switch_from, resolve_effective_target_monitor_id, verify_switch_results,
     PendingVerification, SwitchOutcome, SwitchSource, SwitchWarning,
 };
+use std::collections::BTreeMap;
 
 pub struct AppController {
     pub config_mgr: ConfigManager,
@@ -35,7 +36,7 @@ pub struct AppController {
     pub recovery: RecoveryManager,
     pub sys: Box<dyn WindowSystem>,
     pub pending_verification: Option<PendingVerification>,
-    pub last_warnings: Vec<SwitchWarning>,
+    pub scene_warnings: BTreeMap<String, Vec<SwitchWarning>>,
     pub launcher_monitor_id: String,
     pub launcher_dpi: u32,
 }
@@ -68,7 +69,7 @@ impl AppController {
             recovery,
             sys,
             pending_verification: None,
-            last_warnings: Vec::new(),
+            scene_warnings: BTreeMap::new(),
             launcher_monitor_id: String::new(),
             launcher_dpi: 96,
         }
@@ -109,6 +110,8 @@ impl AppController {
         }) {
             self.state_mgr.reset_to_unknown();
         }
+        self.scene_warnings
+            .retain(|scene_id, _| config.scene(scene_id).is_some());
         crate::diagnostics::set_verbose_title_logging(config.verbose_title_logging);
         self.config = config;
         Ok(())
@@ -487,12 +490,18 @@ impl AppController {
             source,
         );
 
+        if !outcome.warnings.is_empty() {
+            self.scene_warnings
+                .insert(scene_id.to_owned(), outcome.warnings.clone());
+        } else if !outcome.was_noop_same_scene {
+            self.scene_warnings.remove(scene_id);
+        }
+
         if outcome.switched {
             if let Some(previous) = &self.pending_verification {
                 previous.skip_verification("superseded_by_next_switch");
             }
             self.pending_verification = outcome.verification.clone();
-            self.last_warnings = outcome.warnings.clone();
             self.update_monitor_profile_active_scene(scene_id);
             if let Some(variant_id) = self.state_mgr.active_variant_id() {
                 if let Some(scene) = self
@@ -512,8 +521,6 @@ impl AppController {
                     }
                 }
             }
-        } else if !outcome.was_noop_same_scene || !outcome.warnings.is_empty() {
-            self.last_warnings = outcome.warnings.clone();
         }
 
         outcome
@@ -526,8 +533,17 @@ impl AppController {
             return Vec::new();
         };
         let extra_warnings = verify_switch_results(&pending, &mut self.recovery, &mut *self.sys);
-        self.last_warnings.extend(extra_warnings.clone());
+        if !extra_warnings.is_empty() && self.config.scene(&pending.scene_id).is_some() {
+            self.scene_warnings
+                .entry(pending.scene_id)
+                .or_default()
+                .extend(extra_warnings.iter().cloned());
+        }
         extra_warnings
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.scene_warnings.values().map(Vec::len).sum()
     }
 
     /// Restore all windows minimized by Kiri and reset scene state to `Unknown` (Section 8.1, AT-15).
@@ -546,7 +562,7 @@ impl AppController {
         }
         let count = self.recovery.restore_minimized_by_us(&mut *self.sys, windows);
         self.state_mgr.reset_to_unknown();
-        self.last_warnings.clear();
+        self.scene_warnings.clear();
         count
     }
 

@@ -8,23 +8,28 @@
 //! - Opens in the direction that fits inside the monitor's `work_area`.
 //! - Closes automatically on item selection, clicking `⋯` again, or a short one-shot timer after pointer leave.
 
-use crate::config::{RectData, Scene};
+use crate::config::{RectData, Scene, WindowBinding};
 use crate::launcher::app_icons::LauncherIcons;
 use crate::launcher::input::CORNER_RADIUS_DIP;
 #[cfg(windows)]
 use crate::launcher::layered_frame::LayeredFrame;
 use crate::launcher::paint::{
-    colors, draw_rounded_rect_border_gdiplus, draw_scene_icon, draw_variant_badge,
-    fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
+    colors, draw_rounded_rect_border_gdiplus, draw_scene_icon, draw_scene_warning_dot,
+    draw_variant_badge, fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
 };
 use crate::launcher::variant_fan::{FanAxis, FanOutcome, VariantFanHost, HOLD_OPEN_DELAY_MS};
 use crate::platform::monitors::dip_to_px;
+use crate::platform::WindowSystem;
+use crate::scenes::bindings::BindingResolver;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 /// Custom message sent to the main launcher HWND when an overflow scene item is selected.
 /// `WPARAM` contains the index into the current `overflow_scenes` list.
 /// `LPARAM` is `0` for the preferred/default variant, or `variant_index + 1` for a specific variant.
 pub const WM_APP_OVERFLOW_SELECT: u32 = 0x8000 + 3; // WM_APP + 3
+/// Posted to the launcher host with the owning bar HWND in WPARAM.
+pub(super) const WM_APP_OVERFLOW_FAN_OPENED: u32 = 0x8000 + 17;
 
 const TIMER_OVERFLOW_MOUSE_CHECK: usize = 301;
 const TIMER_OVERFLOW_FAN_HOLD: usize = 302;
@@ -74,9 +79,11 @@ pub fn compute_overflow_popup_rect(
 pub struct OverflowPopup {
     hwnd: windows::Win32::Foundation::HWND,
     parent_hwnd: windows::Win32::Foundation::HWND,
+    host_hwnd: windows::Win32::Foundation::HWND,
     scenes: Vec<Scene>,
     app_icons: Rc<LauncherIcons>,
     active_scene_id: Option<String>,
+    warning_scene_ids: Rc<HashSet<String>>,
     hovered_idx: Option<usize>,
     pressed: Option<usize>,
     tracking_leave: bool,
@@ -130,6 +137,7 @@ unsafe fn create_popup_font(dpi: u32) -> windows::Win32::Graphics::Gdi::HFONT {
 impl OverflowPopup {
     pub fn create(
         parent_hwnd: windows::Win32::Foundation::HWND,
+        host_hwnd: windows::Win32::Foundation::HWND,
         gdiplus: GdiplusContext,
     ) -> Result<Box<Self>, String> {
         use std::sync::Once;
@@ -162,9 +170,11 @@ impl OverflowPopup {
             let mut popup = Box::new(Self {
                 hwnd: HWND::default(),
                 parent_hwnd,
+                host_hwnd,
                 scenes: Vec::new(),
                 app_icons: Rc::new(LauncherIcons::default()),
                 active_scene_id: None,
+                warning_scene_ids: Rc::default(),
                 hovered_idx: None,
                 pressed: None,
                 tracking_leave: false,
@@ -205,6 +215,35 @@ impl OverflowPopup {
         self.visible
     }
 
+    pub(super) fn populate_fan_window_status(
+        &mut self,
+        bindings: &[WindowBinding],
+        resolver: &BindingResolver,
+        sys: &dyn WindowSystem,
+    ) {
+        self.variant_fan
+            .populate_window_status(bindings, resolver, sys);
+    }
+
+    fn apply_fan_update(&mut self, update: impl FnOnce(&mut VariantFanHost) -> FanOutcome) -> bool {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        if !matches!(update(&mut self.variant_fan), FanOutcome::Opened) {
+            return false;
+        }
+
+        unsafe {
+            let _ = PostMessageW(
+                Some(self.host_hwnd),
+                WM_APP_OVERFLOW_FAN_OPENED,
+                WPARAM(self.parent_hwnd.0 as usize),
+                LPARAM(0),
+            );
+        }
+        true
+    }
+
     pub fn hide(&mut self) {
         use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
         use windows::Win32::UI::WindowsAndMessaging::{KillTimer, ShowWindow, SW_HIDE};
@@ -228,6 +267,15 @@ impl OverflowPopup {
         }
     }
 
+    pub(super) fn update_warning_scenes(&mut self, warning_scene_ids: Rc<HashSet<String>>) {
+        if self.visible && self.warning_scene_ids != warning_scene_ids {
+            self.warning_scene_ids = warning_scene_ids;
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
     pub(super) fn toggle_or_show(
         &mut self,
         scenes: Vec<Scene>,
@@ -236,6 +284,7 @@ impl OverflowPopup {
         work_area: RectData,
         dpi: u32,
         app_icons: Rc<LauncherIcons>,
+        warning_scene_ids: Rc<HashSet<String>>,
     ) {
         use windows::Win32::Graphics::Gdi::InvalidateRect;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -254,6 +303,7 @@ impl OverflowPopup {
         self.scenes = scenes;
         self.app_icons = app_icons;
         self.active_scene_id = active_scene_id;
+        self.warning_scene_ids = warning_scene_ids;
         self.work_area = work_area;
         self.dpi = dpi.max(96);
         self.theme.ensure_dpi(self.dpi);
@@ -378,10 +428,10 @@ unsafe extern "system" fn overflow_wndproc(
             WM_MOUSEMOVE => {
                 if popup.variant_fan.is_active() {
                     let mut pt = POINT::default();
-                    if GetCursorPos(&mut pt).is_ok() {
-                        if matches!(popup.variant_fan.on_move(pt.x, pt.y), FanOutcome::Opened) {
-                            let _ = KillTimer(Some(hwnd), TIMER_OVERFLOW_FAN_HOLD);
-                        }
+                    if GetCursorPos(&mut pt).is_ok()
+                        && popup.apply_fan_update(|fan| fan.on_move(pt.x, pt.y))
+                    {
+                        let _ = KillTimer(Some(hwnd), TIMER_OVERFLOW_FAN_HOLD);
                     }
                     return LRESULT(0);
                 }
@@ -573,7 +623,7 @@ unsafe extern "system" fn overflow_wndproc(
                     let _ = KillTimer(Some(hwnd), TIMER_OVERFLOW_FAN_HOLD);
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
-                        let _ = popup.variant_fan.on_hold_timer(pt.x, pt.y);
+                        popup.apply_fan_update(|fan| fan.on_hold_timer(pt.x, pt.y));
                     }
                     return LRESULT(0);
                 }
@@ -738,6 +788,9 @@ unsafe extern "system" fn overflow_wndproc(
                             popup.dpi,
                             popup.app_icons.for_scene(scene),
                         );
+                        if popup.warning_scene_ids.contains(&scene.id) {
+                            draw_scene_warning_dot(graphics, icon_box, popup.dpi);
+                        }
                         if scene.variants.len() > 1 {
                             let badge_rc = RectData {
                                 left: row_right - dip_to_px(18, popup.dpi),
@@ -816,3 +869,7 @@ unsafe extern "system" fn overflow_wndproc(
 
     res.unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
+
+#[cfg(all(test, windows))]
+#[path = "overflow_tests.rs"]
+mod tests;

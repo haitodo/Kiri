@@ -2,6 +2,8 @@
 
 pub mod geometry;
 pub mod gesture;
+#[cfg(test)]
+mod tests;
 #[cfg(windows)]
 mod window;
 
@@ -11,15 +13,55 @@ pub use gesture::{GestureEvent, GesturePhase, VariantGesture, HOLD_OPEN_DELAY_MS
 #[cfg(windows)]
 use self::window::VariantFanWindow;
 #[cfg(windows)]
-use crate::config::{RectData, Scene};
+use crate::config::RectData;
+use crate::config::{Scene, WindowBinding};
+use crate::launcher::app_icons::representative_binding;
 #[cfg(windows)]
 use crate::launcher::app_icons::LauncherIcons;
 #[cfg(windows)]
 use crate::launcher::paint::GdiplusContext;
 #[cfg(windows)]
 use crate::platform::monitors::dip_to_px;
+use crate::platform::WindowSystem;
+use crate::scenes::bindings::BindingResolver;
 #[cfg(windows)]
 use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowStatus {
+    Open,
+    Missing,
+    Unknown,
+}
+
+fn window_statuses(
+    scene: &Scene,
+    bindings: &[WindowBinding],
+    resolver: &BindingResolver,
+    sys: &dyn WindowSystem,
+) -> Vec<WindowStatus> {
+    let representatives: Vec<_> = scene
+        .variants
+        .iter()
+        .map(|variant| representative_binding(scene, Some(&variant.id), bindings))
+        .collect();
+    if representatives.iter().all(Option::is_none) {
+        return vec![WindowStatus::Unknown; representatives.len()];
+    }
+    let Some(windows) = sys.enumerate_windows_for_matching() else {
+        return vec![WindowStatus::Unknown; representatives.len()];
+    };
+    representatives
+        .into_iter()
+        .map(|representative| match representative {
+            // This is presence on the current desktop. The switch resolves target
+            // monitors, ambiguous matches and any windows shared with other variants.
+            Some(binding) if resolver.has_matching_window(binding, &windows) => WindowStatus::Open,
+            Some(_) => WindowStatus::Missing,
+            None => WindowStatus::Unknown,
+        })
+        .collect()
+}
 
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +80,7 @@ struct ActiveFanSession {
     scene: Scene,
     app_icons: Rc<LauncherIcons>,
     preferred_index: Option<usize>,
+    window_statuses: Option<Vec<WindowStatus>>,
     layout: FanLayout,
     dpi: u32,
 }
@@ -109,6 +152,7 @@ impl VariantFanHost {
             scene: scene.clone(),
             app_icons,
             preferred_index,
+            window_statuses: None,
             layout,
             dpi,
         })
@@ -160,7 +204,6 @@ impl VariantFanHost {
         let sticky_pad = dip_to_px(4, dpi.max(96));
         self.session = Some(session);
         self.gesture.open_sticky(initial, sticky_pad);
-        self.render_current();
         true
     }
 
@@ -231,18 +274,56 @@ impl VariantFanHost {
         self.apply_event(ev)
     }
 
+    /// The launcher calls this on fan activation so the first frame includes the window statuses.
+    pub(super) fn populate_window_status(
+        &mut self,
+        bindings: &[WindowBinding],
+        resolver: &BindingResolver,
+        sys: &dyn WindowSystem,
+    ) {
+        if self.snapshot_window_status(bindings, resolver, sys) {
+            self.render_current();
+        }
+    }
+
+    fn snapshot_window_status(
+        &mut self,
+        bindings: &[WindowBinding],
+        resolver: &BindingResolver,
+        sys: &dyn WindowSystem,
+    ) -> bool {
+        if !self.is_visible() {
+            return false;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        if session.window_statuses.is_some() {
+            return false;
+        }
+        session.window_statuses = Some(window_statuses(&session.scene, bindings, resolver, sys));
+        true
+    }
+
     fn render_current(&mut self) {
         let selected = self.gesture.selected_index();
+        let _ = self.ensure_window();
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let scene = session.scene.clone();
-        let app_icons = session.app_icons.clone();
-        let layout = session.layout.clone();
-        let preferred = session.preferred_index;
-        let dpi = session.dpi;
-        if let Some(window) = self.ensure_window() {
-            window.render(&scene, &layout, selected, preferred, dpi, &app_icons);
+        let Some(statuses) = session.window_statuses.as_deref() else {
+            return;
+        };
+        if let Some(window) = &mut self.window {
+            window.render(
+                &session.scene,
+                &session.layout,
+                selected,
+                session.preferred_index,
+                session.dpi,
+                &session.app_icons,
+                statuses,
+            );
         }
     }
 
@@ -255,10 +336,7 @@ impl VariantFanHost {
     fn apply_event(&mut self, ev: GestureEvent) -> FanOutcome {
         match ev {
             GestureEvent::None => FanOutcome::None,
-            GestureEvent::OpenFan { .. } => {
-                self.render_current();
-                FanOutcome::Opened
-            }
+            GestureEvent::OpenFan { .. } => FanOutcome::Opened,
             GestureEvent::SelectionChanged { .. } => {
                 if self.gesture.is_fan_visible() {
                     self.render_current();

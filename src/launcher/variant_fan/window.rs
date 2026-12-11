@@ -4,6 +4,7 @@ use super::geometry::{
     FanItemLayout, FanLayout, PILL_DOT_CX_DIP, PILL_DOT_RADIUS_DIP, PILL_ICON_LEFT_DIP,
     PILL_ICON_SIZE_DIP, PILL_TEXT_LEFT_PAD_DIP, PILL_TEXT_RIGHT_PAD_DIP,
 };
+use super::WindowStatus;
 use crate::config::Scene;
 use crate::launcher::app_icons::LauncherIcons;
 use crate::launcher::paint::{
@@ -44,8 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 struct FontResources {
     dpi: u32,
     family: *mut GpFontFamily,
-    font_regular: *mut GpFont,
-    font_bold: *mut GpFont,
+    label_font: *mut GpFont,
     format_left: *mut GpStringFormat,
     format_measure: *mut GpStringFormat,
 }
@@ -65,28 +65,26 @@ impl FontResources {
             }
         }
         let px_size = (12.5 * dpi.max(96) as f32 / 96.0).max(11.0);
-        let mut font_regular: *mut GpFont = std::ptr::null_mut();
-        let mut font_bold: *mut GpFont = std::ptr::null_mut();
-        let _ = GdipCreateFont(
-            family,
-            px_size,
-            FontStyleRegular.0,
-            UnitPixel,
-            &mut font_regular,
-        );
+        let mut label_font: *mut GpFont = std::ptr::null_mut();
         let _ = GdipCreateFont(
             family,
             px_size,
             FontStyleBold.0,
             UnitPixel,
-            &mut font_bold,
+            &mut label_font,
         );
-        if font_regular.is_null() {
+        if label_font.is_null() {
+            let _ = GdipCreateFont(
+                family,
+                px_size,
+                FontStyleRegular.0,
+                UnitPixel,
+                &mut label_font,
+            );
+        }
+        if label_font.is_null() {
             let _ = GdipDeleteFontFamily(family);
             return None;
-        }
-        if font_bold.is_null() {
-            font_bold = font_regular;
         }
 
         let mut format_left: *mut GpStringFormat = std::ptr::null_mut();
@@ -109,8 +107,7 @@ impl FontResources {
         Some(Self {
             dpi,
             family,
-            font_regular,
-            font_bold,
+            label_font,
             format_left,
             format_measure,
         })
@@ -126,12 +123,7 @@ impl Drop for FontResources {
             if !self.format_measure.is_null() {
                 let _ = GdipDeleteStringFormat(self.format_measure);
             }
-            if !self.font_bold.is_null() && self.font_bold != self.font_regular {
-                let _ = GdipDeleteFont(self.font_bold);
-            }
-            if !self.font_regular.is_null() {
-                let _ = GdipDeleteFont(self.font_regular);
-            }
+            let _ = GdipDeleteFont(self.label_font);
             if !self.family.is_null() {
                 let _ = GdipDeleteFontFamily(self.family);
             }
@@ -247,35 +239,22 @@ impl VariantFanWindow {
                         Width: 4096.0,
                         Height: 256.0,
                     };
-                    let mut bound_bold = RectF::default();
-                    let status_bold = GdipMeasureString(
+                    let mut bounds = RectF::default();
+                    let status = GdipMeasureString(
                         graphics,
                         windows::core::PCWSTR(wide.as_ptr()),
                         wide.len() as i32,
-                        fonts.font_bold,
+                        fonts.label_font,
                         &layout_rect,
                         fonts.format_measure,
-                        &mut bound_bold,
+                        &mut bounds,
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                     );
-                    let mut bound_reg = RectF::default();
-                    let status_reg = GdipMeasureString(
-                        graphics,
-                        windows::core::PCWSTR(wide.as_ptr()),
-                        wide.len() as i32,
-                        fonts.font_regular,
-                        &layout_rect,
-                        fonts.format_measure,
-                        &mut bound_reg,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    );
-                    match (status_bold == GpOk, status_reg == GpOk) {
-                        (true, true) => bound_bold.Width.max(bound_reg.Width).ceil() as i32,
-                        (true, false) => bound_bold.Width.ceil() as i32,
-                        (false, true) => bound_reg.Width.ceil() as i32,
-                        (false, false) => (v.name.chars().count() as i32) * fallback_per_char,
+                    if status == GpOk {
+                        bounds.Width.ceil() as i32
+                    } else {
+                        (v.name.chars().count() as i32) * fallback_per_char
                     }
                 })
                 .collect();
@@ -289,7 +268,7 @@ impl VariantFanWindow {
         }
     }
 
-    pub fn render(
+    pub(super) fn render(
         &mut self,
         scene: &Scene,
         layout: &FanLayout,
@@ -297,6 +276,7 @@ impl VariantFanWindow {
         preferred_index: Option<usize>,
         dpi: u32,
         app_icons: &LauncherIcons,
+        window_statuses: &[WindowStatus],
     ) {
         let dpi = dpi.max(96);
         self.ensure_fonts(dpi);
@@ -348,6 +328,7 @@ impl VariantFanWindow {
                     preferred_index,
                     dpi,
                     app_icons,
+                    window_statuses,
                 );
                 let _ = GdipDeleteGraphics(graphics);
             }
@@ -405,6 +386,7 @@ impl VariantFanWindow {
         preferred_index: Option<usize>,
         dpi: u32,
         app_icons: &LauncherIcons,
+        window_statuses: &[WindowStatus],
     ) {
         let scale = dpi as f32 / 96.0;
         let origin = PointF {
@@ -476,15 +458,15 @@ impl VariantFanWindow {
 
             let dot_cx = x + (PILL_DOT_CX_DIP as f32 * scale);
             let dot_cy = y + ph / 2.0;
-            let dot_color = if is_selected {
-                fill_circle(graphics, dot_cx, dot_cy, dot_r + 1.8 * scale, 0x6093C5FD);
-                0xFFFFFFFF
-            } else if is_preferred {
-                0xFF93C5FD
-            } else {
-                0x3DFFFFFF
-            };
-            fill_circle(graphics, dot_cx, dot_cy, dot_r, dot_color);
+            match window_statuses.get(item.index) {
+                Some(WindowStatus::Open) => {
+                    fill_circle(graphics, dot_cx, dot_cy, dot_r, 0xFFE2E8F0);
+                }
+                Some(WindowStatus::Missing) => {
+                    draw_circle_outline(graphics, dot_cx, dot_cy, dot_r, 0xFFB1BDCF, 1.2 * scale);
+                }
+                Some(WindowStatus::Unknown) | None => {}
+            }
 
             draw_scene_icon_in_square(
                 graphics,
@@ -513,16 +495,11 @@ impl VariantFanWindow {
                 let wide: Vec<u16> = variant.name.encode_utf16().collect();
                 let mut text_brush: *mut GpSolidFill = std::ptr::null_mut();
                 if GdipCreateSolidFill(text_argb, &mut text_brush) == GpOk && !text_brush.is_null() {
-                    let font = if is_selected || is_preferred {
-                        fonts.font_bold
-                    } else {
-                        fonts.font_regular
-                    };
                     let _ = GdipDrawString(
                         graphics,
                         windows::core::PCWSTR(wide.as_ptr()),
                         wide.len() as i32,
-                        font,
+                        fonts.label_font,
                         &text_rect,
                         fonts.format_left,
                         text_brush as *mut GpBrush,
@@ -721,6 +698,7 @@ mod tests {
             Some(0),
             96,
             &LauncherIcons::default(),
+            &[WindowStatus::Open, WindowStatus::Missing],
         );
         assert!(win.visible);
         win.hide();
@@ -728,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn variant_labels_fit_without_clipping_in_regular_and_bold() {
+    fn variant_labels_fit_without_clipping_at_multiple_dpis() {
         let mut scene = Scene::default();
         for name in [
             "Antigravity",
@@ -791,29 +769,27 @@ mod tests {
                         Height: ph,
                     };
                     let wide: Vec<u16> = v.name.encode_utf16().collect();
-                    for (style, font) in [("regular", fonts.font_regular), ("bold", fonts.font_bold)] {
-                        let mut bound = RectF::default();
-                        let mut codepoints_fitted = 0i32;
-                        let status = GdipMeasureString(
-                            graphics,
-                            windows::core::PCWSTR(wide.as_ptr()),
-                            wide.len() as i32,
-                            font,
-                            &fit_rect,
-                            fonts.format_left,
-                            &mut bound,
-                            &mut codepoints_fitted,
-                            std::ptr::null_mut(),
-                        );
-                        assert_eq!(status, GpOk);
-                        assert_eq!(
-                            codepoints_fitted,
-                            wide.len() as i32,
-                            "dpi={dpi} style={style} name={:?} clipped ({codepoints_fitted}/{}) in avail_w={avail_w}",
-                            v.name,
-                            wide.len()
-                        );
-                    }
+                    let mut bound = RectF::default();
+                    let mut codepoints_fitted = 0i32;
+                    let status = GdipMeasureString(
+                        graphics,
+                        windows::core::PCWSTR(wide.as_ptr()),
+                        wide.len() as i32,
+                        fonts.label_font,
+                        &fit_rect,
+                        fonts.format_left,
+                        &mut bound,
+                        &mut codepoints_fitted,
+                        std::ptr::null_mut(),
+                    );
+                    assert_eq!(status, GpOk);
+                    assert_eq!(
+                        codepoints_fitted,
+                        wide.len() as i32,
+                        "dpi={dpi} name={:?} clipped ({codepoints_fitted}/{}) in avail_w={avail_w}",
+                        v.name,
+                        wide.len()
+                    );
                 }
                 let _ = GdipDeleteGraphics(graphics);
                 let _ = DeleteDC(mem_dc);

@@ -31,7 +31,9 @@ use crate::launcher::input::{
     wheel_scene_index, HitTarget, LauncherLayout, SceneWheel,
 };
 use crate::launcher::menu::{show_context_menu, MenuCommand};
-use crate::launcher::overflow::{OverflowPopup, WM_APP_OVERFLOW_SELECT};
+use crate::launcher::overflow::{
+    OverflowPopup, WM_APP_OVERFLOW_FAN_OPENED, WM_APP_OVERFLOW_SELECT,
+};
 use crate::launcher::app_icons::LauncherIcons;
 #[cfg(windows)]
 use crate::launcher::layered_frame::LayeredFrame;
@@ -63,7 +65,7 @@ use crate::settings::{
     SettingsPage,
 };
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -106,6 +108,7 @@ struct BarSnapshot {
     last_known_scene_id: Option<String>,
     active_in_overflow: bool,
     warning_count: usize,
+    warning_scene_ids: Rc<HashSet<String>>,
 }
 
 impl BarSnapshot {
@@ -123,7 +126,8 @@ impl BarSnapshot {
             active_scene_id: active_scene.map(str::to_owned),
             scene_state: app.state_mgr.state().clone(),
             last_known_scene_id: app.state_mgr.last_known_scene_id().map(str::to_owned),
-            warning_count: app.last_warnings.len(),
+            warning_count: app.warning_count(),
+            warning_scene_ids: Rc::new(app.scene_warnings.keys().cloned().collect()),
         }
     }
 
@@ -310,7 +314,7 @@ impl LauncherBarWindow {
             .map_err(|e| format!("CreateWindowExW(bar) failed: {}", e))?;
 
             let theme = GdiThemeCache::new(dpi);
-            let overflow_popup = OverflowPopup::create(hwnd, theme.gdiplus.clone()).ok();
+            let overflow_popup = OverflowPopup::create(hwnd, host_hwnd, theme.gdiplus.clone()).ok();
             let variant_fan = VariantFanHost::new(theme.gdiplus.clone());
 
             let tooltip_hwnd = CreateWindowExW(
@@ -389,6 +393,9 @@ impl LauncherBarWindow {
     }
 
     fn apply_snapshot(&mut self, snapshot: Rc<BarSnapshot>) {
+        if let Some(overflow) = &mut self.overflow_popup {
+            overflow.update_warning_scenes(snapshot.warning_scene_ids.clone());
+        }
         self.snapshot = snapshot;
         self.layout = self.snapshot.compute_layout(self.dpi);
         self.invalidate();
@@ -419,7 +426,7 @@ impl LauncherBarWindow {
             active_in_overflow: self.snapshot.active_in_overflow,
             hovered: &self.hovered,
             pressed: &self.pressed,
-            has_warnings: self.snapshot.warning_count > 0,
+            warning_scene_ids: &self.snapshot.warning_scene_ids,
         };
         paint_launcher(frame.dc, &mut self.theme, &state);
         frame
@@ -911,10 +918,15 @@ impl LauncherWindowHost {
     }
 
     fn refresh_all_bars_snapshot(&mut self) {
-        if self.bars.is_empty() {
+        if self.bars.is_empty()
+            && !self.cursor_popup.as_ref().is_some_and(|popup| popup.visible)
+        {
             return;
         }
         let snapshot = Rc::new(BarSnapshot::from_app(&self.app));
+        if let Some(popup) = &mut self.cursor_popup {
+            popup.update_warning_scenes(snapshot.warning_scene_ids.clone());
+        }
         for bar in &mut self.bars {
             bar.apply_snapshot(snapshot.clone());
         }
@@ -1113,7 +1125,14 @@ impl LauncherWindowHost {
             }
         }
         if let Some(popup) = &mut self.cursor_popup {
-            match popup.show(cursor, monitor, &self.app.config, self.app.state_mgr.active_scene_id()) {
+            let warning_scene_ids = Rc::new(self.app.scene_warnings.keys().cloned().collect());
+            match popup.show(
+                cursor,
+                monitor,
+                &self.app.config,
+                self.app.state_mgr.active_scene_id(),
+                warning_scene_ids,
+            ) {
                 Ok(input) => {
                     if let Err(error) = self.cursor_input.set_popup(Some(input)) {
                         log_warn("launcher", &format!("Could not hook popup mouse input: {error}"));
@@ -1276,23 +1295,23 @@ impl LauncherWindowHost {
 
         match cmd {
             MenuCommand::ShowWarnings => {
-                if self.app.last_warnings.is_empty() {
+                if self.app.scene_warnings.is_empty() {
                     self.notify_tray("Kiri - 警告", "現在記録されている警告はありません。", false);
                     return;
                 }
-                let lines = format_switch_warnings(
-                    &self.app.last_warnings,
-                    &self.app.config.bindings,
-                    &self.app.config.scenes,
-                );
-                let numbered: Vec<String> = lines
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| format!("{}. {}", i + 1, l))
-                    .collect();
+                let shown_warnings = self.app.scene_warnings.clone();
+                let config = &self.app.config;
+                let mut sections = Vec::new();
+                for (scene_id, warnings) in &shown_warnings {
+                    let name = config
+                        .scene(scene_id)
+                        .map_or(scene_id.as_str(), |scene| scene.name.as_str());
+                    let lines = format_switch_warnings(warnings, &config.bindings, &config.scenes);
+                    sections.push(format!("{}\n・{}", name, lines.join("\n・")));
+                }
                 let body = format!(
-                    "直近のシーン切替で以下の警告が発生しました:\n\n{}\n\n確認後、ランチャーの警告インジケーター（オレンジ点）をクリアしますか？",
-                    numbered.join("\n")
+                    "シーンごとの最新の切替警告です。\n\n{}\n\n表示中の警告をクリアしますか？",
+                    sections.join("\n\n")
                 );
                 let body_w = HSTRING::from(body);
                 let ans = unsafe {
@@ -1304,7 +1323,9 @@ impl LauncherWindowHost {
                     )
                 };
                 if ans == IDYES {
-                    self.app.last_warnings.clear();
+                    self.app
+                        .scene_warnings
+                        .retain(|scene_id, warnings| shown_warnings.get(scene_id) != Some(warnings));
                     self.refresh_all_bars_snapshot();
                 }
             }
@@ -1556,7 +1577,7 @@ impl LauncherWindowHost {
                         screen_x,
                         screen_y,
                         self.app.config.launcher.orientation,
-                        self.app.last_warnings.len(),
+                        self.app.warning_count(),
                         has_active_scene,
                         can_hide,
                     ) {
@@ -1577,6 +1598,15 @@ impl LauncherWindowHost {
                     if active {
                         self.hide_other_bar_popups(Some(bar_hwnd));
                         self.hide_cursor_popup();
+                        if let Some(bar) =
+                            self.bars.iter_mut().find(|b| b.hwnd.0 as usize == bar_hwnd)
+                        {
+                            bar.variant_fan.populate_window_status(
+                                &self.app.config.bindings,
+                                &self.app.resolver,
+                                &*self.app.sys,
+                            );
+                        }
                     }
                     let _ = self.cursor_input.set_bar_fan_active(active);
                 }
@@ -1660,7 +1690,7 @@ unsafe extern "system" fn host_wndproc(
                         pt.x,
                         pt.y,
                         host.app.config.launcher.orientation,
-                        host.app.last_warnings.len(),
+                        host.app.warning_count(),
                         has_active_scene,
                         false,
                     ) {
@@ -1725,7 +1755,33 @@ unsafe extern "system" fn host_wndproc(
             }
 
             WM_APP_CURSOR_POPUP_FAN_STATE => {
-                host.cursor_input.set_popup_fan_active(wparam.0 != 0);
+                let active = wparam.0 != 0;
+                host.cursor_input.set_popup_fan_active(active);
+                if active {
+                    if let Some(popup) = &mut host.cursor_popup {
+                        popup.populate_fan_window_status(
+                            &host.app.config.bindings,
+                            &host.app.resolver,
+                            &*host.app.sys,
+                        );
+                    }
+                }
+                LRESULT(0)
+            }
+
+            WM_APP_OVERFLOW_FAN_OPENED => {
+                if let Some(overflow) = host
+                    .bars
+                    .iter_mut()
+                    .find(|bar| bar.hwnd.0 as usize == wparam.0)
+                    .and_then(|bar| bar.overflow_popup.as_mut())
+                {
+                    overflow.populate_fan_window_status(
+                        &host.app.config.bindings,
+                        &host.app.resolver,
+                        &*host.app.sys,
+                    );
+                }
                 LRESULT(0)
             }
 
@@ -2426,6 +2482,7 @@ unsafe extern "system" fn bar_wndproc(
                                     work_area,
                                     dpi,
                                     bar.snapshot.app_icons.clone(),
+                                    bar.snapshot.warning_scene_ids.clone(),
                                 );
                             }
                         }
@@ -2553,6 +2610,7 @@ mod tests {
                 last_known_scene_id: None,
                 active_in_overflow: false,
                 warning_count: 0,
+                warning_scene_ids: Rc::default(),
             })
         };
         let initial = snapshot(40);
@@ -2597,6 +2655,7 @@ mod tests {
             last_known_scene_id: None,
             active_in_overflow: false,
             warning_count: 0,
+            warning_scene_ids: Rc::default(),
         });
         // Keep the native HWND offscreen while simulating two displays with different DPI.
         let mut monitors = FakeWindowSystem::new_dual_monitor().monitors;

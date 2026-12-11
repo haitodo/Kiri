@@ -247,6 +247,19 @@ pub fn matches_window_rule(rule: &WindowMatch, win: &WindowInstance) -> bool {
     matches_title_rule(&rule.title_rule, &win.title)
 }
 
+fn find_registered_window<'a>(
+    binding: &WindowBinding,
+    mut windows: impl Iterator<Item = &'a WindowInstance>,
+) -> Option<&'a WindowInstance> {
+    let hint = binding.instance_hint.as_ref()?;
+    let (hwnd, pid, start_time) = (hint.last_hwnd?, hint.last_pid?, hint.last_start_time?);
+    windows.find(|win| {
+        win.matches_runtime_identity(hwnd, pid, start_time)
+            && (binding.match_rule.exe_path.is_empty()
+                || executable_matches(&binding.match_rule.exe_path, &win.exe_path))
+    })
+}
+
 /// Registry that caches runtime `(hwnd, pid, process_start_time)` identities for each `binding.id`.
 #[derive(Debug, Default, Clone)]
 pub struct BindingResolver {
@@ -278,6 +291,18 @@ impl BindingResolver {
 
     pub fn cached_identity(&self, binding_id: &str) -> Option<&BoundRuntimeIdentity> {
         self.runtime_cache.get(binding_id)
+    }
+
+    /// Check presence on the current desktop without claiming a window or updating the cache.
+    pub fn has_matching_window(&self, binding: &WindowBinding, windows: &[WindowInstance]) -> bool {
+        self.cached_identity(&binding.id).is_some_and(|id| {
+            windows
+                .iter()
+                .any(|win| win.matches_runtime_identity(id.hwnd, id.pid, id.process_start_time))
+        }) || find_registered_window(binding, windows.iter()).is_some()
+            || windows
+                .iter()
+                .any(|win| matches_window_rule(&binding.match_rule, win))
     }
 
     /// Resolve a `WindowBinding` against currently enumerated windows and a single `target_monitor_id`.
@@ -321,23 +346,15 @@ impl BindingResolver {
         }
 
         // Also check persisted `last_hwnd + last_pid + last_start_time` for live window before rule matching
-        if let Some(ref hint) = binding.instance_hint {
-            if let (Some(h_hwnd), Some(h_pid), Some(h_start)) =
-                (hint.last_hwnd, hint.last_pid, hint.last_start_time)
-            {
-                if let Some(live) = all_windows.iter().find(|w| {
-                    !claimed_hwnds.contains(&w.hwnd)
-                        && w.matches_runtime_identity(h_hwnd, h_pid, h_start)
-                        && (binding.match_rule.exe_path.is_empty()
-                            || executable_matches(&binding.match_rule.exe_path, &w.exe_path))
-                }) {
-                    self.bind_explicit(&binding.id, live);
-                    if live.monitor_id == target_monitor_id {
-                        return BindingResolution::Resolved(live.clone());
-                    } else {
-                        return BindingResolution::MovedToOtherMonitor(live.clone());
-                    }
-                }
+        let unclaimed = all_windows
+            .iter()
+            .filter(|w| !claimed_hwnds.contains(&w.hwnd));
+        if let Some(live) = find_registered_window(binding, unclaimed) {
+            self.bind_explicit(&binding.id, live);
+            if live.monitor_id == target_monitor_id {
+                return BindingResolution::Resolved(live.clone());
+            } else {
+                return BindingResolution::MovedToOtherMonitor(live.clone());
             }
         }
 
@@ -451,20 +468,12 @@ impl BindingResolver {
         }
 
         // Stage 1b: Check persisted `(last_hwnd, last_pid, last_start_time)` from registration if window is still alive
-        if let Some(ref hint) = binding.instance_hint {
-            if let (Some(h_hwnd), Some(h_pid), Some(h_start)) =
-                (hint.last_hwnd, hint.last_pid, hint.last_start_time)
-            {
-                if let Some(live) = all_windows.iter().find(|w| {
-                    !claimed_hwnds.contains(&w.hwnd)
-                        && w.matches_runtime_identity(h_hwnd, h_pid, h_start)
-                        && (binding.match_rule.exe_path.is_empty()
-                            || executable_matches(&binding.match_rule.exe_path, &w.exe_path))
-                }) {
-                    self.bind_explicit(&binding.id, live);
-                    return BindingResolution::Resolved(live.clone());
-                }
-            }
+        let unclaimed = all_windows
+            .iter()
+            .filter(|w| !claimed_hwnds.contains(&w.hwnd));
+        if let Some(live) = find_registered_window(binding, unclaimed) {
+            self.bind_explicit(&binding.id, live);
+            return BindingResolution::Resolved(live.clone());
         }
 
         // Stage 2: App was closed and reopened (or had no HWND hint) -> match by rule & monitor placement

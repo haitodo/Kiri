@@ -796,6 +796,70 @@ mod tests {
     }
 
     #[test]
+    fn switch_warnings_follow_the_requested_scene_through_verification_and_retry() {
+        let mut cfg = setup_standard_config();
+        cfg.scenes
+            .iter_mut()
+            .find(|scene| scene.id == "code")
+            .unwrap()
+            .desktop_monitor_ids
+            .push("MON-2-TARGET".into());
+        cfg.scenes
+            .iter_mut()
+            .find(|scene| scene.id == "web")
+            .unwrap()
+            .target = Some(TargetConfig {
+                monitor_policy: MonitorPolicy::Fixed,
+                monitor_id: Some("disconnected".into()),
+            });
+
+        let mut sys = FakeWindowSystem::new_dual_monitor();
+        sys.add_window(make_win(
+            20,
+            200,
+            r"C:\Apps\MT5\terminal64.exe",
+            "MetaQuotes::MetaTrader::5.00",
+            "MT5",
+            "MON-2-TARGET",
+        ));
+        sys.tray_hiding_hwnds.insert(20);
+        let config_path = test_journal_path("scene_warnings_config");
+        let journal_path = test_journal_path("scene_warnings");
+        let mut app = AppController::new(
+            ConfigManager::new(config_path.clone()),
+            RecoveryManager::new(journal_path.clone()),
+            Box::new(sys),
+        );
+        app.config = cfg;
+
+        let code = app.switch_to_scene("code", None, SwitchSource::BarClick);
+        assert!(code.switched && code.warnings.is_empty());
+        assert_eq!(app.warning_count(), 0);
+
+        let web = app.switch_to_scene("web", None, SwitchSource::BarClick);
+        assert!(!web.switched);
+        assert_eq!(app.scene_warnings["web"], web.warnings);
+        let verification_warning = SwitchWarning::HiddenToTrayOnMinimize {
+            binding_id: "mt5".into(),
+            hwnd: 20,
+        };
+        assert_eq!(app.run_post_switch_verification(), [verification_warning.clone()]);
+        assert_eq!(app.scene_warnings["code"], [verification_warning]);
+        assert_eq!(app.scene_warnings["web"], web.warnings);
+
+        let trade = app.switch_to_scene("trade", None, SwitchSource::BarClick);
+        assert!(trade.switched && trade.warnings.is_empty());
+        assert_eq!(app.warning_count(), 2);
+        let retry = app.switch_to_scene("code", None, SwitchSource::BarClick);
+        assert!(retry.switched && retry.warnings.is_empty());
+        assert!(!app.scene_warnings.contains_key("code"));
+        assert_eq!(app.scene_warnings["web"], web.warnings);
+
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_file(journal_path);
+    }
+
+    #[test]
     fn test_tray_hiding_app_detected_during_verification() {
         let mut cfg = setup_standard_config();
         cfg.scenes

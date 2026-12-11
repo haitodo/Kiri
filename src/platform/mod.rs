@@ -218,6 +218,11 @@ pub trait WindowSystem {
     /// Use the same display snapshot for window attribution and the caller's target checks.
     fn enumerate_windows_with_monitors(&self, monitors: &[MonitorInfoData]) -> Vec<WindowInstance>;
 
+    /// Take a current-desktop snapshot for rule matching, without attributing windows to monitors.
+    fn enumerate_windows_for_matching(&self) -> Option<Vec<WindowInstance>> {
+        Some(self.enumerate_windows_with_monitors(&[]))
+    }
+
     /// Query the live state of a specific HWND (even if it became invisible after minimizing to system tray).
     fn query_window(&self, hwnd: u64) -> Option<WindowInstance>;
 

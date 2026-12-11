@@ -7,10 +7,12 @@ use super::app_icons::LauncherIcons;
 use super::input::{point_in_rect, SceneWheel};
 use super::paint::{GdiThemeCache, GdiplusContext};
 use super::variant_fan::{FanAxis, FanOutcome, VariantFanHost, HOLD_OPEN_DELAY_MS};
-use crate::config::{AppConfig, CursorPopupPosition, RectData, Scene, Shortcut};
+use crate::config::{AppConfig, CursorPopupPosition, RectData, Scene, Shortcut, WindowBinding};
 use crate::platform::cursor_input::{PopupInput, WM_APP_CURSOR_POPUP_WHEEL, WM_APP_DISMISS_CURSOR_POPUP};
 use crate::platform::monitors::{clamp_and_snap_in_work_area, dip_to_px};
-use crate::platform::MonitorInfoData;
+use crate::platform::{MonitorInfoData, WindowSystem};
+use crate::scenes::bindings::BindingResolver;
+use std::collections::HashSet;
 use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::Once;
@@ -300,6 +302,7 @@ pub struct CursorPopup {
     app_icons: Rc<LauncherIcons>,
     shortcuts: Vec<Shortcut>,
     active_scene_id: Option<String>,
+    warning_scene_ids: Rc<HashSet<String>>,
     dpi: u32,
     layout: PopupLayout,
     window_width: i32,
@@ -322,6 +325,16 @@ pub struct CursorPopup {
 impl CursorPopup {
     pub fn is_fan_active(&self) -> bool {
         self.variant_fan.is_active()
+    }
+
+    pub(super) fn populate_fan_window_status(
+        &mut self,
+        bindings: &[WindowBinding],
+        resolver: &BindingResolver,
+        sys: &dyn WindowSystem,
+    ) {
+        self.variant_fan
+            .populate_window_status(bindings, resolver, sys);
     }
 
     pub fn create(owner: HWND, gdiplus: GdiplusContext) -> windows::core::Result<Box<Self>> {
@@ -361,6 +374,7 @@ impl CursorPopup {
                 app_icons: Rc::new(LauncherIcons::default()),
                 shortcuts: Vec::new(),
                 active_scene_id: None,
+                warning_scene_ids: Rc::default(),
                 dpi: 96,
                 layout: PopupLayout::new(96, 0, 0, false),
                 window_width: 0,
@@ -390,11 +404,13 @@ impl CursorPopup {
         monitor: &MonitorInfoData,
         config: &AppConfig,
         active_scene_id: Option<&str>,
+        warning_scene_ids: Rc<HashSet<String>>,
     ) -> windows::core::Result<PopupInput> {
         self.scenes = config.ordered_scenes().into_iter().cloned().collect();
         self.app_icons = Rc::new(LauncherIcons::from_config(config));
         self.shortcuts.clone_from(&config.shortcuts);
         self.active_scene_id = active_scene_id.map(str::to_owned);
+        self.warning_scene_ids = warning_scene_ids;
         self.work_area = monitor.work_area;
         self.palette = PopupPalette::system();
         if self.dpi != monitor.dpi {
@@ -669,6 +685,15 @@ impl CursorPopup {
         }
 
         self.scene_wheel.steps(delta)
+    }
+
+    pub(super) fn update_warning_scenes(&mut self, warning_scene_ids: Rc<HashSet<String>>) {
+        if self.visible && self.warning_scene_ids != warning_scene_ids {
+            self.warning_scene_ids = warning_scene_ids;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
     }
 
     pub fn update_active_scene(&mut self, active_scene_id: Option<&str>) {
@@ -1181,7 +1206,9 @@ mod tests {
                 x: work_area.left + work_area.width() / 2,
                 y: work_area.bottom - 40,
             };
-            let bounds = popup.show(cursor, &monitor, &config, Some("code")).unwrap();
+            let bounds = popup
+                .show(cursor, &monitor, &config, Some("code"), Rc::default())
+                .unwrap();
             let mut actual = RECT::default();
             GetWindowRect(popup.hwnd, &mut actual).unwrap();
             assert_eq!(actual, win_rect(bounds.rect));
