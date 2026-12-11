@@ -158,7 +158,8 @@
         "properties": {
           "id": { "type": "string", "minLength": 1 },
           "name": { "type": "string", "minLength": 1 },
-          "icon": { "type": "string" },
+          "icon": { "type": "string", "description": "Fallback when the registered app icon is unavailable." },
+          "representative_binding_id": { "type": "string", "minLength": 1 },
           "order": { "type": "integer" },
           "pinned": { "type": "boolean" },
           "target": { "$ref": "#/properties/target" },
@@ -174,6 +175,7 @@
               "properties": {
                 "id": { "type": "string", "minLength": 1 },
                 "name": { "type": "string", "minLength": 1 },
+                "representative_binding_id": { "type": "string", "minLength": 1 },
                 "desktop_monitor_ids": {
                   "$ref": "#/$defs/desktopMonitorIds",
                   "description": "Additional monitors that show the desktop in this variant."

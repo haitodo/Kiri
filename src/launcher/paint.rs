@@ -9,12 +9,16 @@
 //! - Clearly distinguishes `Active(scene)` (accent highlight + border) vs `Unknown` (unselected,
 //!   with an optional subtle underline dot for `last_known_scene_id`).
 
-use crate::config::{Orientation, RectData};
-use crate::launcher::input::{HitTarget, LauncherLayout, CORNER_RADIUS_DIP};
+use crate::config::{Orientation, RectData, Scene};
+#[cfg(windows)]
+use crate::launcher::app_icons::{AppIconCache, AppIconSource, LauncherIcons};
+use crate::launcher::input::{HitTarget, LauncherLayout};
 use crate::platform::monitors::dip_to_px;
 use crate::scenes::manager::SceneState;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+pub(super) const DOCK_CORNER_RADIUS_DIP: i32 = 12;
 
 /// Built-in vector icon presets `(id, japanese_label)`.
 pub const BUILTIN_ICONS: &[(&str, &str)] = &[
@@ -55,14 +59,15 @@ use windows::Win32::Graphics::Gdi::{
 #[cfg(windows)]
 use windows::Win32::Graphics::GdiPlus::{
     DashCapRound, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure,
-    GdipCreateBitmapFromHICON, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
-    GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDisposeImage, GdipDrawEllipse, GdipDrawImageRect, GdipDrawLine, GdipDrawPath,
-    GdipDrawRectangle, GdipFillEllipse, GdipFillPath, GdipLoadImageFromFile,
+    GdipCreateBitmapFromHICON, GdipCreateFromHDC, GdipCreateLineBrushFromRect, GdipCreatePath,
+    GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
+    GdipDeletePen, GdipDisposeImage, GdipDrawEllipse, GdipDrawImageRect, GdipDrawLine,
+    GdipDrawPath, GdipDrawRectangle, GdipFillEllipse, GdipFillPath, GdipLoadImageFromFile,
     GdipSetInterpolationMode, GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode,
     GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpGraphics, GpImage,
-    GpPath, GpPen, GpSolidFill, InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound,
-    Ok as GpOk, SmoothingModeAntiAlias, UnitPixel,
+    GpLineGradient, GpPath, GpPen, GpSolidFill, InterpolationModeHighQualityBicubic, LineCapRound,
+    LineJoinRound, LinearGradientModeVertical, Ok as GpOk, RectF, SmoothingModeAntiAlias,
+    UnitPixel, WrapModeTileFlipXY,
 };
 
 #[cfg(windows)]
@@ -129,6 +134,7 @@ impl GdiplusContext {
 /// Cached GDI brushes and GDI+ resources so we never leak objects per `WM_PAINT` (Section 7.3).
 #[cfg(windows)]
 pub struct GdiThemeCache {
+    pub(super) app_icons: AppIconCache,
     pub gdiplus: GdiplusContext,
     pub bg_brush: HBRUSH,
     pub border_brush: HBRUSH,
@@ -149,6 +155,7 @@ impl GdiThemeCache {
     pub fn with_context(dpi: u32, gdiplus: GdiplusContext) -> Self {
         unsafe {
             Self {
+                app_icons: AppIconCache::default(),
                 gdiplus,
                 bg_brush: CreateSolidBrush(rgb(24, 26, 31)),
                 border_brush: CreateSolidBrush(rgb(52, 57, 68)),
@@ -261,6 +268,8 @@ impl Drop for GdiThemeCache {
 
 pub struct PaintState<'a> {
     pub layout: &'a LauncherLayout,
+    #[cfg(windows)]
+    pub(super) app_icons: &'a LauncherIcons,
     pub scene_state: &'a SceneState,
     pub last_known_scene_id: Option<&'a str>,
     pub active_in_overflow: bool,
@@ -316,6 +325,42 @@ pub unsafe fn fill_rounded_rect_gdiplus(
 }
 
 #[cfg(windows)]
+pub(super) unsafe fn fill_rounded_gradient(
+    graphics: *mut GpGraphics,
+    rect: RectF,
+    radius: f32,
+    top: u32,
+    bottom: u32,
+) {
+    let Some(path) = create_rounded_rect_path(rect.X, rect.Y, rect.Width, rect.Height, radius)
+    else {
+        return;
+    };
+    let mut gradient: *mut GpLineGradient = std::ptr::null_mut();
+    let brush = if GdipCreateLineBrushFromRect(
+        &rect,
+        top,
+        bottom,
+        LinearGradientModeVertical,
+        WrapModeTileFlipXY,
+        &mut gradient,
+    ) == GpOk
+        && !gradient.is_null()
+    {
+        gradient as *mut GpBrush
+    } else {
+        let mut solid: *mut GpSolidFill = std::ptr::null_mut();
+        let _ = GdipCreateSolidFill(top, &mut solid);
+        solid as *mut GpBrush
+    };
+    if !brush.is_null() {
+        let _ = GdipFillPath(graphics, brush, path);
+        let _ = GdipDeleteBrush(brush);
+    }
+    let _ = GdipDeletePath(path);
+}
+
+#[cfg(windows)]
 pub unsafe fn draw_rounded_rect_border_gdiplus(
     graphics: *mut GpGraphics,
     x: f32,
@@ -366,19 +411,32 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
         let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
 
         let scale = dpi as f32 / 96.0;
-        let outer_radius = (CORNER_RADIUS_DIP as f32 * scale).max(4.0);
-        let btn_radius = ((CORNER_RADIUS_DIP - 1) as f32 * scale).max(3.5);
-        let stroke = (1.0 * scale).max(1.0);
+        let outer_radius = DOCK_CORNER_RADIUS_DIP as f32 * scale;
+        let btn_radius = 9.0 * scale;
+        let stroke = scale.max(1.0);
 
-        // Rounded outer frame inset cleanly inside window bounds
+        fill_rounded_gradient(
+            graphics,
+            RectF {
+                X: 0.0,
+                Y: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+            },
+            outer_radius,
+            0xFF21242C,
+            0xFF15171C,
+        );
+        // The antialiased border sits just inside the native rounded window region.
+        let inset = stroke / 2.0;
         draw_rounded_rect_border_gdiplus(
             graphics,
-            0.5,
-            0.5,
-            (w as f32 - 1.0).max(1.0),
-            (h as f32 - 1.0).max(1.0),
-            outer_radius,
-            colors::BORDER_ARGB,
+            inset,
+            inset,
+            w as f32 - stroke,
+            h as f32 - stroke,
+            outer_radius - inset,
+            0x28FFFFFF,
             stroke,
         );
 
@@ -386,7 +444,8 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
         for (idx, slot) in state.layout.scene_buttons.iter().enumerate() {
             let is_active = matches!(state.scene_state, SceneState::Active { scene_id, .. } if scene_id == &slot.scene.id);
             let is_last_hint = matches!(state.scene_state, SceneState::Unknown)
-                && state.last_known_scene_id == Some(slot.scene.id.as_str());
+                && state.last_known_scene_id == Some(slot.scene.id.as_str())
+                && slot.scene.variants.len() < 2;
             let is_hovered = matches!(
                 state.hovered,
                 HitTarget::SceneButton { index, .. } if *index == idx
@@ -425,28 +484,39 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
             );
         }
 
-        // Grip dots (`⠿`, rotated cleanly according to bar orientation)
-        draw_grip_dots_gdiplus(graphics, &state.layout.grip_rect, state.layout.orientation, dpi);
+        draw_dock_grip(
+            graphics,
+            &state.layout.grip_rect,
+            state.layout.orientation,
+            *state.hovered == HitTarget::Grip || *state.pressed == HitTarget::Grip,
+            scale,
+        );
 
-        // Scene icons & multi-variant corner badges
         for slot in &state.layout.scene_buttons {
             let is_active = matches!(state.scene_state, SceneState::Active { scene_id, .. } if scene_id == &slot.scene.id);
+            let mut icon_rect = slot.rect;
+            if slot.scene.variants.len() > 1 {
+                icon_rect.bottom -= dip_to_px(6, dpi);
+            }
             draw_scene_icon(
                 graphics,
                 theme,
-                &slot.rect,
+                &icon_rect,
                 &slot.scene.icon,
                 &slot.scene.name,
                 is_active,
                 dpi,
+                state.app_icons.for_scene(&slot.scene),
             );
             if slot.scene.variants.len() > 1 {
-                let badge_color = if is_active {
-                    0xDDEAF2FF
-                } else {
-                    0xB88C96A8
-                };
-                draw_variant_badge(graphics, slot.rect, badge_color, dpi);
+                draw_dock_variant_marks(
+                    graphics,
+                    slot.rect,
+                    &slot.scene,
+                    state.scene_state,
+                    state.last_known_scene_id,
+                    scale,
+                );
             }
         }
 
@@ -472,58 +542,50 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
 }
 
 #[cfg(windows)]
-unsafe fn draw_grip_dots_gdiplus(
+unsafe fn draw_dock_grip(
     graphics: *mut GpGraphics,
     rect: &RectData,
     orientation: Orientation,
-    dpi: u32,
+    highlighted: bool,
+    scale: f32,
 ) {
     let cx = (rect.left + rect.right) as f32 / 2.0;
     let cy = (rect.top + rect.bottom) as f32 / 2.0;
-    let dot_r = (1.3 * dpi as f32 / 96.0).max(1.0);
-    let step_minor = (4.0 * dpi as f32 / 96.0).max(3.0);
-    let step_major = (5.0 * dpi as f32 / 96.0).max(4.0);
-
+    let dot_r = scale;
+    let spacing = 4.5 * scale;
+    let color = if highlighted { 0xA6F1F5F9 } else { 0x4DF1F5F9 };
     let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-    if GdipCreateSolidFill(0xFF6E7687, &mut brush) == GpOk {
-        match orientation {
-            Orientation::Horizontal => {
-                // 2 cols x 3 rows (vertical grip strip on left)
-                for col in [-1.0f32, 1.0f32] {
-                    for row in [-1.0f32, 0.0f32, 1.0f32] {
-                        let x = cx + (col * step_minor) / 2.0;
-                        let y = cy + row * step_major;
-                        let _ = GdipFillEllipse(
-                            graphics,
-                            brush as *mut GpBrush,
-                            x - dot_r,
-                            y - dot_r,
-                            dot_r * 2.0,
-                            dot_r * 2.0,
-                        );
-                    }
-                }
-            }
-            Orientation::Vertical => {
-                // 3 cols x 2 rows (horizontal grip strip on top)
-                for col in [-1.0f32, 0.0f32, 1.0f32] {
-                    for row in [-1.0f32, 1.0f32] {
-                        let x = cx + col * step_major;
-                        let y = cy + (row * step_minor) / 2.0;
-                        let _ = GdipFillEllipse(
-                            graphics,
-                            brush as *mut GpBrush,
-                            x - dot_r,
-                            y - dot_r,
-                            dot_r * 2.0,
-                            dot_r * 2.0,
-                        );
-                    }
-                }
+    if GdipCreateSolidFill(color, &mut brush) == GpOk && !brush.is_null() {
+        for short in [-0.5, 0.5] {
+            for long in [-1.0, 0.0, 1.0] {
+                let (dx, dy) = match orientation {
+                    Orientation::Horizontal => (short, long),
+                    Orientation::Vertical => (long, short),
+                };
+                let _ = GdipFillEllipse(
+                    graphics,
+                    brush as *mut GpBrush,
+                    cx + dx * spacing - dot_r,
+                    cy + dy * spacing - dot_r,
+                    dot_r * 2.0,
+                    dot_r * 2.0,
+                );
             }
         }
         let _ = GdipDeleteBrush(brush as *mut GpBrush);
     }
+
+    let thickness = scale.max(1.0);
+    let (x, y, w, h) = match orientation {
+        Orientation::Horizontal => (rect.right as f32, cy - 9.0 * scale, thickness, 18.0 * scale),
+        Orientation::Vertical => (
+            cx - 9.0 * scale,
+            rect.bottom as f32,
+            18.0 * scale,
+            thickness,
+        ),
+    };
+    fill_rounded_rect_gdiplus(graphics, x, y, w, h, thickness / 2.0, 0x16FFFFFF);
 }
 
 #[cfg(windows)]
@@ -545,22 +607,24 @@ unsafe fn draw_button_bg_gdiplus(
     let stroke = (1.0 * dpi as f32 / 96.0).max(1.0);
 
     if is_active {
-        let fill = if is_pressed {
-            colors::BTN_ACTIVE_PRESSED_ARGB
+        let (top, bottom) = if is_pressed {
+            (0xFF253554, 0xFF1B2944)
         } else {
-            colors::BTN_ACTIVE_ARGB
+            (0xFF29436B, 0xFF1C3152)
         };
-        fill_rounded_rect_gdiplus(graphics, x, y, w, h, radius, fill);
-        draw_rounded_rect_border_gdiplus(
+        fill_rounded_gradient(
             graphics,
-            x,
-            y,
-            w,
-            h,
+            RectF {
+                X: x,
+                Y: y,
+                Width: w,
+                Height: h,
+            },
             radius,
-            colors::BTN_ACTIVE_BORDER_ARGB,
-            stroke,
+            top,
+            bottom,
         );
+        draw_rounded_rect_border_gdiplus(graphics, x, y, w, h, radius, 0xA060A5FA, stroke);
     } else if is_pressed {
         fill_rounded_rect_gdiplus(graphics, x, y, w, h, radius, colors::BTN_PRESSED_ARGB);
         draw_rounded_rect_border_gdiplus(graphics, x, y, w, h, radius, colors::BORDER_ARGB, stroke);
@@ -583,6 +647,66 @@ unsafe fn draw_button_bg_gdiplus(
             bar_h / 2.0,
             colors::SUBTLE_HINT_ARGB,
         );
+    }
+}
+
+#[cfg(windows)]
+unsafe fn draw_dock_variant_marks(
+    graphics: *mut GpGraphics,
+    rect: RectData,
+    scene: &Scene,
+    scene_state: &SceneState,
+    last_known_scene_id: Option<&str>,
+    scale: f32,
+) {
+    let (active, active_variant) = match scene_state {
+        SceneState::Active {
+            scene_id,
+            variant_id,
+        } if scene_id == &scene.id => (true, variant_id.as_deref()),
+        _ => (false, None),
+    };
+    let current_variant = active_variant
+        .and_then(|id| scene.variants.iter().position(|variant| variant.id == id))
+        .or_else(|| {
+            let preferred = scene.preferred_variant()?;
+            scene
+                .variants
+                .iter()
+                .position(|variant| variant.id == preferred.id)
+        })
+        .unwrap_or(0);
+
+    let diameter = 2.5 * scale;
+    let current_width = 6.0 * scale;
+    let gap = 2.0 * scale;
+    let available_width = rect.width() as f32 - 5.0 * scale;
+    let capacity = 1 + ((available_width - current_width) / (diameter + gap)) as usize;
+    let variant_count = scene.variants.len();
+    let count = variant_count.min(capacity).min(5);
+    // When there are more variants than fit, keep the mark's position proportional.
+    let current = (current_variant * (count - 1) + (variant_count - 1) / 2) / (variant_count - 1);
+    let width = current_width + (count - 1) as f32 * (diameter + gap);
+    let mut x = rect.left as f32 + (rect.width() as f32 - width) / 2.0;
+    let y = rect.bottom as f32 - 5.0 * scale;
+    let is_last_hint = matches!(scene_state, SceneState::Unknown)
+        && last_known_scene_id == Some(scene.id.as_str());
+    let current_color = if active {
+        0xFF93C5FD
+    } else if is_last_hint {
+        0xDE7897C0
+    } else {
+        0xB8E2E8F0
+    };
+    let other_color = if active { 0x5293C5FD } else { 0x38FFFFFF };
+    for index in 0..count {
+        let (mark_width, color) = if index == current {
+            (current_width, current_color)
+        } else {
+            (diameter, other_color)
+        };
+        fill_rounded_rect_gdiplus(graphics, x, y, mark_width, diameter, diameter / 2.0, color);
+        x += mark_width + gap;
     }
 }
 
@@ -616,42 +740,81 @@ pub(super) unsafe fn draw_variant_badge(
 }
 
 #[cfg(windows)]
-pub unsafe fn draw_scene_icon(
+pub(super) unsafe fn draw_scene_icon(
     graphics: *mut GpGraphics,
     theme: &mut GdiThemeCache,
     rect: &RectData,
     icon_name: &str,
-    scene_name: &str,
+    _scene_name: &str,
     is_active: bool,
     dpi: u32,
+    app_icon: Option<&AppIconSource>,
 ) {
     let cx = (rect.left + rect.right) as f32 / 2.0;
     let cy = (rect.top + rect.bottom) as f32 / 2.0;
+    let scale = dpi as f32 / 96.0;
+    let button_size = rect.width().min(rect.height()) as f32;
+    let size = (button_size * 0.66).clamp(1.0, 26.0 * scale);
+    let vector_half = (button_size * 0.25).clamp(5.5 * scale, 10.0 * scale);
+    let color = if is_active { 0xFFFFFFFF } else { 0xFFCDD4E0 };
+    draw_scene_icon_in_square(
+        graphics,
+        theme,
+        RectF {
+            X: cx - size / 2.0,
+            Y: cy - size / 2.0,
+            Width: size,
+            Height: size,
+        },
+        icon_name,
+        vector_half,
+        color,
+        app_icon,
+    );
+}
 
-    // Check if an external image/icon file is configured and loadable
+#[cfg(windows)]
+pub(super) unsafe fn draw_scene_icon_in_square(
+    graphics: *mut GpGraphics,
+    theme: &mut GdiThemeCache,
+    square: RectF,
+    icon_name: &str,
+    vector_half: f32,
+    color: u32,
+    app_icon: Option<&AppIconSource>,
+) {
+    if theme.app_icons.draw(
+        graphics,
+        app_icon,
+        square.X,
+        square.Y,
+        square.Width.round() as i32,
+    ) {
+        return;
+    }
+
+    let dpi = theme.cached_dpi;
     if let Some(img) = theme.get_or_load_image(icon_name, dpi) {
-        let max_dim = ((rect.right - rect.left).min(rect.bottom - rect.top) as f32 * 0.62)
-            .clamp(12.0, 26.0 * dpi as f32 / 96.0);
         let _ = GdipDrawImageRect(
             graphics,
             img,
-            cx - max_dim / 2.0,
-            cy - max_dim / 2.0,
-            max_dim,
-            max_dim,
+            square.X,
+            square.Y,
+            square.Width,
+            square.Height,
         );
         return;
     }
 
-    let btn_min = (rect.right - rect.left).min(rect.bottom - rect.top) as f32;
-    let half = (btn_min * 0.25).clamp(5.5 * dpi as f32 / 96.0, 10.0 * dpi as f32 / 96.0);
-    let color = if is_active {
-        0xFFFFFFFF // Crisp pure white
-    } else {
-        0xFFCDD4E0 // rgb(205, 212, 224)
-    };
-    let _ = scene_name;
-    draw_builtin_icon_gdiplus(graphics, cx, cy, half, dpi, icon_name, color);
+    draw_builtin_icon_gdiplus(
+        graphics,
+        square.X + square.Width / 2.0,
+        square.Y + square.Height / 2.0,
+        vector_half,
+        dpi,
+        icon_name,
+        color,
+    );
 }
 
 /// Shared antialiased built-in vector icon renderer used by Fixed Bar, OverflowPopup, and CursorPopup.
@@ -1019,8 +1182,8 @@ mod tests {
                 };
 
                 for (id, _) in BUILTIN_ICONS {
-                    draw_scene_icon(graphics, &mut theme, &rect, id, "Test", true, dpi);
-                    draw_scene_icon(graphics, &mut theme, &rect, id, "Test", false, dpi);
+                    draw_scene_icon(graphics, &mut theme, &rect, id, "Test", true, dpi, None);
+                    draw_scene_icon(graphics, &mut theme, &rect, id, "Test", false, dpi, None);
                 }
                 draw_scene_icon(
                     graphics,
@@ -1030,10 +1193,12 @@ mod tests {
                     "Test",
                     false,
                     dpi,
+                    None,
                 );
 
-                draw_grip_dots_gdiplus(graphics, &rect, Orientation::Horizontal, dpi);
-                draw_grip_dots_gdiplus(graphics, &rect, Orientation::Vertical, dpi);
+                let scale = dpi as f32 / 96.0;
+                draw_dock_grip(graphics, &rect, Orientation::Horizontal, false, scale);
+                draw_dock_grip(graphics, &rect, Orientation::Vertical, true, scale);
                 draw_overflow_dots_gdiplus(graphics, &rect, true, dpi);
                 draw_overflow_dots_gdiplus(graphics, &rect, false, dpi);
                 draw_warn_dot_gdiplus(graphics, w, dpi);

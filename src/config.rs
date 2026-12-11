@@ -174,6 +174,8 @@ pub struct Scene {
     pub order: i32,
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representative_binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<TargetConfig>,
     /// Monitors that show the desktop for every variant of this scene.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -213,6 +215,8 @@ impl Scene {
 pub struct SceneVariant {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representative_binding_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub desktop_monitor_ids: Vec<String>,
 }
@@ -1068,6 +1072,7 @@ mod tests {
         legacy.scenes[0].variants.push(SceneVariant {
             id: "default".into(),
             name: "Default".into(),
+            representative_binding_id: None,
             desktop_monitor_ids: Vec::new(),
         });
         let bytes = serde_json::to_vec(&legacy).unwrap();

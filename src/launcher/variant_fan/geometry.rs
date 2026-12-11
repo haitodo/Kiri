@@ -34,21 +34,19 @@ pub struct FanLayout {
     pub items: Vec<FanItemLayout>,
 }
 
-const PILL_HEIGHT_DIP: i32 = 28;
-const PILL_MIN_WIDTH_DIP: i32 = 60;
+const PILL_HEIGHT_DIP: i32 = 34;
+const LIST_PILL_HEIGHT_DIP: i32 = 28;
+const PILL_MIN_WIDTH_DIP: i32 = 70;
 const PILL_MAX_WIDTH_DIP: i32 = 190;
-pub(super) const PILL_DOT_CX_DIP: i32 = 10;
+pub(super) const PILL_DOT_CX_DIP: i32 = 13;
 pub(super) const PILL_DOT_RADIUS_DIP: i32 = 3;
-pub(super) const PILL_DOT_GAP_DIP: i32 = 6;
-pub(super) const PILL_TEXT_RIGHT_PAD_DIP: i32 = 6;
-// Keep a small buffer above the painted dot + margins (`25` DIP) so `dip_to_px` rounding
-// and GDI+ glyph overhang never clip the last character when bolded.
+pub(super) const PILL_ICON_LEFT_DIP: i32 = PILL_DOT_CX_DIP + PILL_DOT_RADIUS_DIP + 7;
+pub(super) const PILL_ICON_SIZE_DIP: i32 = 15;
+pub(super) const PILL_TEXT_LEFT_PAD_DIP: i32 = PILL_ICON_LEFT_DIP + PILL_ICON_SIZE_DIP + 6;
+pub(super) const PILL_TEXT_RIGHT_PAD_DIP: i32 = 11;
+// Allow for pixel rounding and bold glyph overhang.
 const PILL_HPAD_SAFETY_DIP: i32 = 3;
-const PILL_HPAD_DIP: i32 = PILL_DOT_CX_DIP
-    + PILL_DOT_RADIUS_DIP
-    + PILL_DOT_GAP_DIP
-    + PILL_TEXT_RIGHT_PAD_DIP
-    + PILL_HPAD_SAFETY_DIP;
+const PILL_HPAD_DIP: i32 = PILL_TEXT_LEFT_PAD_DIP + PILL_TEXT_RIGHT_PAD_DIP + PILL_HPAD_SAFETY_DIP;
 const PILL_GAP_DIP: i32 = 6;
 const DEADZONE_RADIUS_DIP: i32 = 18;
 const FAN_RADIUS_DIP: i32 = 76;
@@ -109,7 +107,13 @@ impl FanLayout {
             };
         }
 
-        let pill_h = dip_to_px(PILL_HEIGHT_DIP, dpi).max(20);
+        let is_list_fallback = count > MAX_FAN_ITEMS;
+        let height_dip = if is_list_fallback {
+            LIST_PILL_HEIGHT_DIP
+        } else {
+            PILL_HEIGHT_DIP
+        };
+        let pill_h = dip_to_px(height_dip, dpi).max(20);
         let min_w = dip_to_px(PILL_MIN_WIDTH_DIP, dpi);
         let max_w = dip_to_px(PILL_MAX_WIDTH_DIP, dpi)
             .min((work_area.width() - dip_to_px(EDGE_MARGIN_DIP * 2, dpi)).max(min_w));
@@ -122,7 +126,6 @@ impl FanLayout {
             .map(|&w| (w + hpad).clamp(min_w, max_w))
             .collect();
 
-        let is_list_fallback = count > MAX_FAN_ITEMS;
         let mut rects = if is_list_fallback {
             layout_list(
                 origin_x,
@@ -482,7 +485,6 @@ fn layout_list(
     edge_margin: i32,
 ) -> Vec<RectData> {
     let count = pill_widths.len();
-    let max_w = *pill_widths.iter().max().unwrap_or(&0);
     let step_y = pill_h + gap;
     let total_h = count as i32 * pill_h + (count.saturating_sub(1) as i32) * gap;
     let avail_h = (work_area.height() - edge_margin * 2).max(pill_h);
@@ -491,7 +493,16 @@ fn layout_list(
     let columns = if total_h > avail_h && count >= 2 { 2 } else { 1 };
     let rows = count.div_ceil(columns);
     let col_h = rows as i32 * pill_h + (rows.saturating_sub(1) as i32) * gap;
-    let total_w = columns as i32 * max_w + (columns as i32 - 1) * gap;
+    let column_gaps = (columns as i32 - 1) * gap;
+    let available_width = work_area.width() - edge_margin * 2 - column_gaps;
+    let column_limit = (available_width / columns as i32).max(1);
+    let max_w = pill_widths
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .min(column_limit);
+    let total_w = columns as i32 * max_w + column_gaps;
 
     let (base_left, base_top) = match axis {
         FanAxis::Vertical => {
@@ -731,6 +742,52 @@ mod tests {
         assert!(layout.is_list_fallback);
         assert_eq!(layout.items.len(), 7);
         assert_no_overlaps_and_in_bounds(&layout, work);
+    }
+
+    #[test]
+    fn tall_list_keeps_a_single_column_when_compact_pills_fit() {
+        let work = work_1080p();
+        let anchor = RectData {
+            left: 20,
+            top: 990,
+            right: 68,
+            bottom: 1038,
+        };
+        let layout = FanLayout::compute(anchor, &[90; 18], work, FanAxis::Vertical, 144);
+
+        assert!(layout.is_list_fallback);
+        assert!(layout
+            .items
+            .iter()
+            .all(|item| item.center_x == layout.items[0].center_x));
+        assert_no_overlaps_and_in_bounds(&layout, work);
+    }
+
+    #[test]
+    fn two_list_columns_leave_room_for_the_icon_padding_on_narrow_work_areas() {
+        let work = RectData {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 600,
+        };
+        let anchor = RectData {
+            left: 10,
+            top: 250,
+            right: 46,
+            bottom: 285,
+        };
+        let layout = FanLayout::compute(anchor, &[210; 16], work, FanAxis::Horizontal, 192);
+
+        assert!(layout.is_list_fallback);
+        assert_ne!(layout.items[0].center_x, layout.items[8].center_x);
+        assert_no_overlaps_and_in_bounds(&layout, work);
+        for item in &layout.items {
+            assert_eq!(
+                layout.hit_fanning(item.center_x, item.center_y),
+                Some(item.index)
+            );
+        }
     }
 
     #[test]

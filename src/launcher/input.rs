@@ -301,6 +301,7 @@ mod tests {
             .map(|name| crate::config::SceneVariant {
                 id: name.into(),
                 name: name.into(),
+                representative_binding_id: None,
                 desktop_monitor_ids: Vec::new(),
             })
             .collect();

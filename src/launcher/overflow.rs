@@ -9,6 +9,7 @@
 //! - Closes automatically on item selection, clicking `⋯` again, or a short one-shot timer after pointer leave.
 
 use crate::config::{RectData, Scene};
+use crate::launcher::app_icons::LauncherIcons;
 use crate::launcher::input::CORNER_RADIUS_DIP;
 use crate::launcher::paint::{
     colors, draw_rounded_rect_border_gdiplus, draw_scene_icon, draw_variant_badge,
@@ -16,6 +17,7 @@ use crate::launcher::paint::{
 };
 use crate::launcher::variant_fan::{FanAxis, FanOutcome, VariantFanHost, HOLD_OPEN_DELAY_MS};
 use crate::platform::monitors::dip_to_px;
+use std::rc::Rc;
 
 /// Custom message sent to the main launcher HWND when an overflow scene item is selected.
 /// `WPARAM` contains the index into the current `overflow_scenes` list.
@@ -71,6 +73,7 @@ pub struct OverflowPopup {
     hwnd: windows::Win32::Foundation::HWND,
     parent_hwnd: windows::Win32::Foundation::HWND,
     scenes: Vec<Scene>,
+    app_icons: Rc<LauncherIcons>,
     active_scene_id: Option<String>,
     hovered_idx: Option<usize>,
     pressed: Option<usize>,
@@ -158,6 +161,7 @@ impl OverflowPopup {
                 hwnd: HWND::default(),
                 parent_hwnd,
                 scenes: Vec::new(),
+                app_icons: Rc::new(LauncherIcons::default()),
                 active_scene_id: None,
                 hovered_idx: None,
                 pressed: None,
@@ -222,13 +226,14 @@ impl OverflowPopup {
         }
     }
 
-    pub fn toggle_or_show(
+    pub(super) fn toggle_or_show(
         &mut self,
         scenes: Vec<Scene>,
         active_scene_id: Option<String>,
         anchor_screen_rect: RectData,
         work_area: RectData,
         dpi: u32,
+        app_icons: Rc<LauncherIcons>,
     ) {
         use windows::Win32::Graphics::Gdi::{
             CreateRoundRectRgn, DeleteObject, InvalidateRect, SetWindowRgn, HGDIOBJ,
@@ -247,6 +252,7 @@ impl OverflowPopup {
 
         let rc = compute_overflow_popup_rect(anchor_screen_rect, scenes.len(), dpi, work_area);
         self.scenes = scenes;
+        self.app_icons = app_icons;
         self.active_scene_id = active_scene_id;
         self.work_area = work_area;
         self.dpi = dpi.max(96);
@@ -450,6 +456,7 @@ unsafe extern "system" fn overflow_wndproc(
                                     popup.dpi,
                                     pt.x,
                                     pt.y,
+                                    popup.app_icons.clone(),
                                 )
                             {
                                 let _ = SetCapture(hwnd);
@@ -734,6 +741,7 @@ unsafe extern "system" fn overflow_wndproc(
                             &scene.name,
                             is_active,
                             popup.dpi,
+                            popup.app_icons.for_scene(scene),
                         );
                         if scene.variants.len() > 1 {
                             let badge_rc = RectData {

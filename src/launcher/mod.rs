@@ -1,5 +1,6 @@
 //! Launcher UI and shortcut opening.
 
+pub(crate) mod app_icons;
 #[cfg(windows)]
 mod cursor_popup;
 pub mod input;

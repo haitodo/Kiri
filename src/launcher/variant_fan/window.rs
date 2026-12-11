@@ -1,14 +1,16 @@
 //! Layered `WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` fan overlay rendered via GDI+ + `UpdateLayeredWindow`.
 
 use super::geometry::{
-    FanLayout, PILL_DOT_CX_DIP, PILL_DOT_GAP_DIP, PILL_DOT_RADIUS_DIP, PILL_TEXT_RIGHT_PAD_DIP,
+    FanItemLayout, FanLayout, PILL_DOT_CX_DIP, PILL_DOT_RADIUS_DIP, PILL_ICON_LEFT_DIP,
+    PILL_ICON_SIZE_DIP, PILL_TEXT_LEFT_PAD_DIP, PILL_TEXT_RIGHT_PAD_DIP,
 };
 use crate::config::Scene;
+use crate::launcher::app_icons::LauncherIcons;
 use crate::launcher::paint::{
-    colors, draw_rounded_rect_border_gdiplus, fill_rounded_rect_gdiplus, GdiplusContext,
+    colors, draw_rounded_rect_border_gdiplus, draw_scene_icon_in_square, fill_rounded_gradient,
+    fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
 };
 use crate::platform::monitors::dip_to_px;
-use std::f32::consts::PI;
 use std::sync::Once;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
@@ -19,15 +21,17 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::GdiPlus::{
     DashCapRound, FontStyleBold, FontStyleRegular, GdipCreateFont, GdipCreateFontFamilyFromName,
-    GdipCreateFromHDC, GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat,
-    GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDrawArc, GdipDrawEllipse, GdipDrawLine, GdipDrawString,
-    GdipFillEllipse, GdipMeasureString, GdipSetPenLineCap197819, GdipSetSmoothingMode,
-    GdipSetStringFormatAlign, GdipSetStringFormatFlags, GdipSetStringFormatLineAlign,
-    GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GpBrush, GpFont, GpFontFamily,
-    GpGraphics, GpPen, GpSolidFill, GpStringFormat, LineCapRound, Ok as GpOk, RectF,
-    SmoothingModeAntiAlias, StringAlignmentCenter, StringAlignmentNear, StringFormatFlagsNoWrap,
-    StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit, UnitPixel,
+    GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePen1, GdipCreatePen2, GdipCreateSolidFill,
+    GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily,
+    GdipDeleteGraphics, GdipDeletePen, GdipDeleteStringFormat, GdipDrawBeziers, GdipDrawEllipse,
+    GdipDrawString, GdipFillEllipse, GdipMeasureString, GdipSetInterpolationMode,
+    GdipSetPenLineCap197819, GdipSetSmoothingMode, GdipSetStringFormatAlign,
+    GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
+    GdipSetTextRenderingHint, GpBrush, GpFont, GpFontFamily, GpGraphics, GpLineGradient, GpPen,
+    GpSolidFill, GpStringFormat, InterpolationModeHighQualityBicubic, LineCapRound, Ok as GpOk,
+    PointF, RectF, SmoothingModeAntiAlias, StringAlignmentCenter, StringAlignmentNear,
+    StringFormatFlagsNoWrap, StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit,
+    UnitPixel, WrapModeTileFlipXY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -138,9 +142,8 @@ impl Drop for FontResources {
 pub struct VariantFanWindow {
     hwnd: HWND,
     fonts: Option<FontResources>,
+    icon_cache: GdiThemeCache,
     visible: bool,
-    // Keep GDI+ context last so it drops after `FontResources`.
-    _gdiplus: GdiplusContext,
 }
 
 impl VariantFanWindow {
@@ -182,8 +185,8 @@ impl VariantFanWindow {
 
             Ok(Self {
                 hwnd,
-                _gdiplus: gdiplus,
                 fonts: FontResources::new(96),
+                icon_cache: GdiThemeCache::with_context(96, gdiplus),
                 visible: false,
             })
         }
@@ -293,9 +296,11 @@ impl VariantFanWindow {
         selected_index: Option<usize>,
         preferred_index: Option<usize>,
         dpi: u32,
+        app_icons: &LauncherIcons,
     ) {
         let dpi = dpi.max(96);
         self.ensure_fonts(dpi);
+        self.icon_cache.ensure_dpi(dpi);
         let w = layout.bounds.width().max(1);
         let h = layout.bounds.height().max(1);
 
@@ -333,8 +338,17 @@ impl VariantFanWindow {
             let mut graphics: *mut GpGraphics = std::ptr::null_mut();
             if GdipCreateFromHDC(mem_dc, &mut graphics) == GpOk && !graphics.is_null() {
                 let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+                let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
                 let _ = GdipSetTextRenderingHint(graphics, TextRenderingHintAntiAliasGridFit);
-                self.paint_scene_fan(graphics, scene, layout, selected_index, preferred_index, dpi);
+                self.paint_scene_fan(
+                    graphics,
+                    scene,
+                    layout,
+                    selected_index,
+                    preferred_index,
+                    dpi,
+                    app_icons,
+                );
                 let _ = GdipDeleteGraphics(graphics);
             }
 
@@ -383,95 +397,37 @@ impl VariantFanWindow {
     }
 
     unsafe fn paint_scene_fan(
-        &self,
+        &mut self,
         graphics: *mut GpGraphics,
         scene: &Scene,
         layout: &FanLayout,
         selected_index: Option<usize>,
         preferred_index: Option<usize>,
         dpi: u32,
+        app_icons: &LauncherIcons,
     ) {
         let scale = dpi as f32 / 96.0;
-        let ox = (layout.origin_x - layout.bounds.left) as f32;
-        let oy = (layout.origin_y - layout.bounds.top) as f32;
+        let origin = PointF {
+            X: (layout.origin_x - layout.bounds.left) as f32,
+            Y: (layout.origin_y - layout.bounds.top) as f32,
+        };
         let dz = layout.deadzone_radius as f32;
 
-        // 1. Subtle deadzone ring at origin so user knows returning to center cancels
+        // The ring marks the area the user can return to in order to cancel.
         let ring_color = if selected_index.is_none() {
-            0xB84C94F6
+            0xA660A5FA
         } else {
-            0x668C96A8
+            0x4660A5FA
         };
-        draw_circle_outline(graphics, ox, oy, dz, ring_color, (1.5 * scale).max(1.2));
+        draw_circle_outline(graphics, origin.X, origin.Y, dz, ring_color, 1.25 * scale);
+        let tether_end = selected_index
+            .and_then(|i| layout.items.get(i))
+            .map(|item| draw_selected_tether(graphics, layout, item, origin, scale));
 
-        // 2. Subtle arc connecting pills in radial mode
-        if !layout.is_list_fallback && layout.items.len() >= 2 {
-            let mut min_deg = f32::INFINITY;
-            let mut max_deg = f32::NEG_INFINITY;
-            let mut avg_r = 0.0f32;
-            for item in &layout.items {
-                let dx = (item.center_x - layout.origin_x) as f32;
-                let dy = (item.center_y - layout.origin_y) as f32;
-                avg_r += (dx * dx + dy * dy).sqrt();
-                let mut deg = dy.atan2(dx) * 180.0 / PI;
-                // Unwrap relative to base_angle
-                let base_deg = (layout.base_angle as f32) * 180.0 / PI;
-                while deg - base_deg > 180.0 {
-                    deg -= 360.0;
-                }
-                while deg - base_deg < -180.0 {
-                    deg += 360.0;
-                }
-                min_deg = min_deg.min(deg);
-                max_deg = max_deg.max(deg);
-            }
-            avg_r /= layout.items.len() as f32;
-            if avg_r > dz && (max_deg - min_deg).abs() > 1.0 {
-                let mut arc_pen: *mut GpPen = std::ptr::null_mut();
-                if GdipCreatePen1(0x558C96A8, (1.5 * scale).max(1.0), UnitPixel, &mut arc_pen) == GpOk
-                    && !arc_pen.is_null()
-                {
-                    let _ = GdipSetPenLineCap197819(arc_pen, LineCapRound, LineCapRound, DashCapRound);
-                    let _ = GdipDrawArc(
-                        graphics,
-                        arc_pen,
-                        ox - avg_r,
-                        oy - avg_r,
-                        avg_r * 2.0,
-                        avg_r * 2.0,
-                        min_deg,
-                        max_deg - min_deg,
-                    );
-                    let _ = GdipDeletePen(arc_pen);
-                }
-            }
-        }
-
-        // 3. Highlight spoke from origin deadzone edge to selected pill
-        if let Some(sel) = selected_index.and_then(|i| layout.items.get(i)) {
-            let tx = (sel.center_x - layout.bounds.left) as f32;
-            let ty = (sel.center_y - layout.bounds.top) as f32;
-            let dx = tx - ox;
-            let dy = ty - oy;
-            let dist = (dx * dx + dy * dy).sqrt().max(1.0);
-            let sx = ox + dx / dist * dz;
-            let sy = oy + dy / dist * dz;
-            let mut spoke_pen: *mut GpPen = std::ptr::null_mut();
-            if GdipCreatePen1(0xDD4C94F6, (2.2 * scale).max(1.5), UnitPixel, &mut spoke_pen) == GpOk
-                && !spoke_pen.is_null()
-            {
-                let _ = GdipSetPenLineCap197819(spoke_pen, LineCapRound, LineCapRound, DashCapRound);
-                let _ = GdipDrawLine(graphics, spoke_pen, sx, sy, tx, ty);
-                let _ = GdipDeletePen(spoke_pen);
-            }
-        }
-
-        // 4. Variant pills
-        let radius = (8.0 * scale).max(5.0);
-        let stroke = (1.2 * scale).max(1.0);
-        let shadow_off = (2.0 * scale).max(1.5);
-        let dot_r = (PILL_DOT_RADIUS_DIP as f32 * scale).max(2.2);
-
+        let radius = 11.0 * scale;
+        let stroke = scale;
+        let dot_r = PILL_DOT_RADIUS_DIP as f32 * scale;
+        let icon_size = dip_to_px(PILL_ICON_SIZE_DIP, dpi) as f32;
         for item in &layout.items {
             let Some(variant) = scene.variants.get(item.index) else {
                 continue;
@@ -484,59 +440,74 @@ impl VariantFanWindow {
             let is_selected = selected_index == Some(item.index);
             let is_preferred = preferred_index == Some(item.index);
 
-            // Drop shadow
+            let shadow_color = if is_selected { 0x322563EB } else { 0x30000000 };
             fill_rounded_rect_gdiplus(
                 graphics,
-                x,
-                y + shadow_off,
-                pw,
-                ph,
-                radius,
-                0x48000000,
+                x - 1.5 * scale,
+                y + 3.0 * scale,
+                pw + 3.0 * scale,
+                ph + 2.0 * scale,
+                radius + scale,
+                shadow_color,
             );
+            fill_rounded_rect_gdiplus(graphics, x, y + 2.0 * scale, pw, ph, radius, 0x48000000);
 
-            let (fill_argb, border_argb, text_argb) = if is_selected {
-                (0xF5214C8A, colors::BTN_ACTIVE_BORDER_ARGB, 0xFFFFFFFF)
+            let (top, bottom, border, text_argb) = if is_selected {
+                (0xFF1E3A79, 0xFF192A58, 0xBC60A5FA, 0xFFFFFFFF)
             } else if is_preferred {
-                (0xEB1D222C, 0xCC4C94F6, colors::TEXT_PRIMARY_ARGB)
+                (0xF61F222A, 0xFA15171C, 0xA06085B4, colors::TEXT_PRIMARY_ARGB)
             } else {
-                (0xEB181A1F, 0xE63C424F, colors::TEXT_PRIMARY_ARGB)
+                (0xF61F222A, 0xFA15171C, 0x32FFFFFF, 0xFFCBD5E1)
             };
 
-            fill_rounded_rect_gdiplus(graphics, x, y, pw, ph, radius, fill_argb);
-            draw_rounded_rect_border_gdiplus(
+            fill_rounded_gradient(
                 graphics,
-                x,
-                y,
-                pw,
-                ph,
+                RectF {
+                    X: x,
+                    Y: y,
+                    Width: pw,
+                    Height: ph,
+                },
                 radius,
-                border_argb,
-                if is_selected { stroke * 1.4 } else { stroke },
+                top,
+                bottom,
             );
+            draw_rounded_rect_border_gdiplus(graphics, x, y, pw, ph, radius, border, stroke);
 
-            // Preferred indicator dot on left
             let dot_cx = x + (PILL_DOT_CX_DIP as f32 * scale);
             let dot_cy = y + ph / 2.0;
-            let dot_color = if is_preferred {
-                if is_selected {
-                    0xFFFFFFFF
-                } else {
-                    colors::BTN_ACTIVE_BORDER_ARGB
-                }
-            } else if is_selected {
-                0xAAFFFFFF
+            let dot_color = if is_selected {
+                fill_circle(graphics, dot_cx, dot_cy, dot_r + 1.8 * scale, 0x6093C5FD);
+                0xFFFFFFFF
+            } else if is_preferred {
+                0xFF93C5FD
             } else {
-                0x668C96A8
+                0x3DFFFFFF
             };
             fill_circle(graphics, dot_cx, dot_cy, dot_r, dot_color);
 
+            draw_scene_icon_in_square(
+                graphics,
+                &mut self.icon_cache,
+                RectF {
+                    X: x + PILL_ICON_LEFT_DIP as f32 * scale,
+                    Y: y + (ph - icon_size) / 2.0,
+                    Width: icon_size,
+                    Height: icon_size,
+                },
+                &scene.icon,
+                icon_size * 0.45,
+                text_argb,
+                app_icons.for_variant(scene, &variant.id),
+            );
+
             if let Some(ref fonts) = self.fonts {
-                let text_left = dot_cx + dot_r + (PILL_DOT_GAP_DIP as f32 * scale);
+                let text_left = x + PILL_TEXT_LEFT_PAD_DIP as f32 * scale;
                 let text_rect = RectF {
                     X: text_left,
                     Y: y,
-                    Width: (x + pw - (PILL_TEXT_RIGHT_PAD_DIP as f32 * scale) - text_left).max(10.0),
+                    Width: (x + pw - (PILL_TEXT_RIGHT_PAD_DIP as f32 * scale) - text_left)
+                        .max(10.0),
                     Height: ph,
                 };
                 let wide: Vec<u16> = variant.name.encode_utf16().collect();
@@ -560,7 +531,91 @@ impl VariantFanWindow {
                 }
             }
         }
+
+        if let Some(end) = tether_end {
+            fill_circle(graphics, end.X, end.Y, 2.5 * scale, 0xFF93C5FD);
+        }
     }
+}
+
+unsafe fn draw_selected_tether(
+    graphics: *mut GpGraphics,
+    layout: &FanLayout,
+    item: &FanItemLayout,
+    origin: PointF,
+    scale: f32,
+) -> PointF {
+    let target = PointF {
+        X: (item.center_x - layout.bounds.left) as f32,
+        Y: (item.center_y - layout.bounds.top) as f32,
+    };
+    let radius = layout.deadzone_radius as f32;
+    let dx = target.X - origin.X;
+    let dy = target.Y - origin.Y;
+    let half_w = item.rect.width() as f32 / 2.0;
+    let half_h = item.rect.height() as f32 / 2.0;
+    let gap_x = dx.abs() - half_w;
+    let gap_y = dy.abs() - half_h;
+    // Follow the opening axis where there is room, and use the closest facing
+    // side for pills pushed sideways or inward by the monitor edge.
+    let horizontal = if layout.base_angle.cos().abs() > 0.5 {
+        gap_x > radius || gap_x >= gap_y
+    } else {
+        gap_y <= radius && gap_x > gap_y
+    };
+
+    let point = |x, y| PointF { X: x, Y: y };
+    let points = if horizontal {
+        let start_x = origin.X + dx.signum() * radius;
+        let end_x = target.X - dx.signum() * half_w;
+        let middle_x = (start_x + end_x) / 2.0;
+        [
+            point(start_x, origin.Y),
+            point(middle_x, origin.Y),
+            point(middle_x, target.Y),
+            point(end_x, target.Y),
+        ]
+    } else {
+        let start_y = origin.Y + dy.signum() * radius;
+        let end_y = target.Y - dy.signum() * half_h;
+        let middle_y = (start_y + end_y) / 2.0;
+        [
+            point(origin.X, start_y),
+            point(origin.X, middle_y),
+            point(target.X, middle_y),
+            point(target.X, end_y),
+        ]
+    };
+
+    let start = points[0];
+    let end = points[3];
+    let mut gradient: *mut GpLineGradient = std::ptr::null_mut();
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if GdipCreateLineBrush(
+        &start,
+        &end,
+        0x5260A5FA,
+        0xDB60A5FA,
+        WrapModeTileFlipXY,
+        &mut gradient,
+    ) == GpOk
+        && !gradient.is_null()
+    {
+        let _ = GdipCreatePen2(gradient as *mut GpBrush, 2.0 * scale, UnitPixel, &mut pen);
+    }
+    if pen.is_null() {
+        let _ = GdipCreatePen1(0xA660A5FA, 2.0 * scale, UnitPixel, &mut pen);
+    }
+    if !pen.is_null() {
+        let _ = GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
+        let _ = GdipDrawBeziers(graphics, pen, points.as_ptr(), points.len() as i32);
+        let _ = GdipDeletePen(pen);
+    }
+    if !gradient.is_null() {
+        let _ = GdipDeleteBrush(gradient as *mut GpBrush);
+    }
+    fill_circle(graphics, start.X, start.Y, 2.5 * scale, 0xD960A5FA);
+    end
 }
 
 impl Drop for VariantFanWindow {
@@ -633,11 +688,13 @@ mod tests {
             SceneVariant {
                 id: "a".into(),
                 name: "Antigravity".into(),
+                representative_binding_id: None,
                 desktop_monitor_ids: Vec::new(),
             },
             SceneVariant {
                 id: "b".into(),
                 name: "Codex".into(),
+                representative_binding_id: None,
                 desktop_monitor_ids: Vec::new(),
             },
         ];
@@ -657,7 +714,14 @@ mod tests {
             bottom: -19440,
         };
         let layout = FanLayout::compute(anchor, &widths, work, FanAxis::Vertical, 96);
-        win.render(&scene, &layout, Some(0), Some(0), 96);
+        win.render(
+            &scene,
+            &layout,
+            Some(0),
+            Some(0),
+            96,
+            &LauncherIcons::default(),
+        );
         assert!(win.visible);
         win.hide();
         assert!(!win.visible);
@@ -682,6 +746,7 @@ mod tests {
             scene.variants.push(SceneVariant {
                 id: name.into(),
                 name: name.into(),
+                representative_binding_id: None,
                 desktop_monitor_ids: Vec::new(),
             });
         }
@@ -705,8 +770,7 @@ mod tests {
             let layout = FanLayout::compute(anchor, &widths, work, FanAxis::Vertical, dpi);
             let fonts = win.fonts.as_ref().unwrap();
             let scale = dpi as f32 / 96.0;
-            let dot_r = (PILL_DOT_RADIUS_DIP as f32 * scale).max(2.2);
-            let left_consumed = (PILL_DOT_CX_DIP as f32 * scale) + dot_r + (PILL_DOT_GAP_DIP as f32 * scale);
+            let left_consumed = PILL_TEXT_LEFT_PAD_DIP as f32 * scale;
             let right_consumed = PILL_TEXT_RIGHT_PAD_DIP as f32 * scale;
 
             unsafe {

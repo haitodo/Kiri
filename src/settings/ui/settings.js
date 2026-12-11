@@ -130,6 +130,15 @@ function setOptions(node, items, value) {
 function badge(name, variant = '') {
   return el('span', 'icon-box' + (variant ? ' ' + variant : ''), icon(name));
 }
+function sceneArtwork(scene) {
+  const fallback = () => icon(scene.icon);
+  if (scene.app_icon_index == null) return fallback();
+  const image = el('img', 'scene-artwork');
+  image.alt = '';
+  image.addEventListener('error', () => image.replaceWith(fallback()), { once: true });
+  image.src = '/app-icon/' + scene.app_icon_index + '?' + sequence;
+  return image;
+}
 function appIcon(name) {
   if (/terminal/i.test(name)) return 'terminal';
   if (/code/i.test(name)) return 'code';
@@ -325,7 +334,7 @@ function renderScenes() {
     const item = button('', () => { sceneId = scene.id; redraw(); }, { focus: 'scene:' + scene.id });
     item.setAttribute('aria-pressed', String(isSelected));
     item.replaceChildren(...[
-      badge(scene.icon, isSelected ? 'active-scene' : 'neutral'),
+      el('span', 'icon-box ' + (isSelected ? 'active-scene' : 'neutral'), sceneArtwork(scene)),
       el('span', 'identity', el('strong', '', scene.name), el('small', '', detail)),
       isSelected ? el('span', 'check', icon('check')) : null,
     ].filter(Boolean));
@@ -500,11 +509,19 @@ function renderLauncher() {
   const preview = byId('bar-preview');
   if (!cfg.show_bar) { preview.replaceChildren(el('small', '', '固定バーは非表示です。')); return; }
   const scenes = state.bar_scenes;
+  const details = new Map(state.scenes.map((scene) => [scene.id, scene]));
   const bar = el('div', 'bar' + (cfg.orientation === 'vertical' ? ' vertical' : ''),
     el('span', 'grip', icon('grip')),
     ...scenes.map((scene) => {
-      const node = el('span', 'bar-scene', el('span', 'slot', icon(scene.icon)),
-        scene.variants?.length > 1 ? el('span', 'slot variant-arrow', icon('down')) : null);
+      const detail = details.get(scene.id);
+      const count = detail.variants.length;
+      const visible = Math.min(count, 5);
+      const preferred = detail.variants.findIndex(({ id }) => id === detail.preferred_variant);
+      const current = count > 1 ? Math.round(preferred * (visible - 1) / (count - 1)) : 0;
+      const marks = count > 1 ? el('span', 'variant-marks', ...Array.from({ length: visible }, (_, index) =>
+        el('i', index === current ? 'preferred' : ''))) : null;
+      const node = el('span', 'slot' + (scene.id === sceneId ? ' selected' : '') + (marks ? ' multi' : ''),
+        sceneArtwork(detail), marks);
       node.title = scene.name;
       return node;
     }),
@@ -729,11 +746,23 @@ function openCreate() {
     }), { focus: name });
 }
 
+function representativePicker(scene, variant) {
+  const current = variant ? variant.representative_binding_id : scene.representative_binding_id;
+  const apps = state.bindings.filter((binding) => binding.can_represent && (binding.enabled || binding.id === current)
+    && (binding.common_scenes.includes(scene.id) || binding.variants[scene.id]?.includes(variant?.id)));
+  const shared = variant && apps.find((binding) => binding.enabled && binding.id === scene.representative_binding_id);
+  const automatic = shared ? '共通の指定を使う（' + shared.app + '）' : '自動で選ぶ';
+  return select([['', automatic], ...apps.map((binding) => [
+    binding.id, [binding.app, binding.title, binding.monitor_label, binding.enabled ? '' : '無効'].filter(Boolean).join(' · '),
+  ])], apps.some(({ id }) => id === current) ? current : '');
+}
+
 function openSceneDetails() {
   const scene = selected();
   if (!scene || pending) return;
   const name = input(scene.name);
   name.required = true;
+  const representative = representativePicker(scene);
   const options = state.icons.map(([id, name]) => [id, name]);
   options.push(['custom', 'ファイルから選ぶ']);
   const builtIn = state.icons.some(([id]) => id === scene.icon);
@@ -744,7 +773,7 @@ function openSceneDetails() {
     const result = await request('browse', { kind: 'image' });
     if (result?.path) { path.value = result.path; presets.value = 'custom'; imageField.hidden = false; }
   }), { css: 'secondary sm', edit: true });
-  const imageField = el('div', 'stack', field('アイコンのファイル', path), el('div', 'actions', choose));
+  const imageField = el('div', 'stack', field('代替アイコンのファイル', path), el('div', 'actions', choose));
   imageField.hidden = builtIn;
   presets.addEventListener('change', () => { imageField.hidden = presets.value !== 'custom'; });
   const [pin, pinned] = check('固定バーに表示する', scene.pinned);
@@ -757,10 +786,15 @@ function openSceneDetails() {
   const remove = el('div', 'actions', button('シーンを削除', () => confirm('「' + scene.name + '」を削除しますか？',
     'このシーンの切替キーと保存した配置も削除されます。ほかのシーンに共有したウィンドウは残ります。', 'シーンを削除',
     () => applyDialog('delete_scene', { id: scene.id })), { css: 'danger sm', edit: true }));
-  for (const ctrl of [name, presets, pinned, order]) ctrl.disabled = state.read_only;
-  openDialog('シーンの詳細設定', '', [field('シーン名', name), field('アイコン', presets), imageField, pin, field('表示の順番', order), layouts, remove],
+  for (const ctrl of [name, representative, presets, pinned, order]) ctrl.disabled = state.read_only;
+  const representativeLabel = scene.variants.length ? '共通の代表アプリ' : '代表アプリ';
+  openDialog('シーンの詳細設定', '', [field('シーン名', name), field(representativeLabel, representative,
+    scene.variants.length ? '各構成で代表アプリを個別に指定できます。' : '自動では登録順をもとに選びます。'),
+    field('代替アイコン', presets, '代表アプリのアイコンを取得できない場合に表示します。'),
+    imageField, pin, field('表示の順番', order), layouts, remove],
     '編集に反映', state.read_only ? undefined : () => applyDialog('edit_scene', {
       id: scene.id, name: name.value, icon: presets.value === 'custom' ? path.value : presets.value,
+      representative_binding_id: representative.value || null,
       pinned: pinned.checked, order: Number(order.value),
     }), { focus: state.read_only ? undefined : name });
 }
@@ -769,6 +803,7 @@ function openVariantEditor(edit) {
   const scene = selected();
   if (!scene || state.read_only || pending) return;
   const variant = edit ? selectedVariant(scene) : null;
+  const representative = variant ? representativePicker(scene, variant) : null;
   const original = !scene.variants.length ? input('標準') : null;
   const name = input(variant?.name || '');
   name.required = true;
@@ -786,9 +821,11 @@ function openVariantEditor(edit) {
     original ? '登録済みのウィンドウは元の構成に引き継ぎます。' : '', [
       ...(original ? [field('元の構成名', original)] : []),
       field(original ? '新しい構成名' : '構成名', name),
+      ...(representative ? [field('代表アプリ', representative, '自動ではこの構成に登録したアプリを優先します。')] : []),
       ...(remove ? [remove] : []),
     ], variant ? '編集に反映' : '追加', () => variant
-      ? applyDialog('rename_variant', { scene: scene.id, variant: variant.id, name: name.value })
+      ? applyDialog('edit_variant', { scene: scene.id, variant: variant.id, name: name.value,
+        representative_binding_id: representative.value || null })
       : applyDialog('create_variant', { scene: scene.id, original_name: original?.value, name: name.value }, ({ variant }) => {
         editedVariants.set(scene.id, variant);
         queueMicrotask(() => byId('add-windows').focus({ preventScroll: true }));

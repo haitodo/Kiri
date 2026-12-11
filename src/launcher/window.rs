@@ -28,11 +28,13 @@ use crate::launcher::cursor_popup::{
     WM_APP_CURSOR_POPUP_FAN_STATE,
 };
 use crate::launcher::input::{
-    wheel_scene_index, HitTarget, LauncherLayout, SceneWheel, CORNER_RADIUS_DIP,
+    wheel_scene_index, HitTarget, LauncherLayout, SceneWheel,
 };
 use crate::launcher::menu::{show_context_menu, MenuCommand};
 use crate::launcher::overflow::{OverflowPopup, WM_APP_OVERFLOW_SELECT};
-use crate::launcher::paint::{paint_launcher, GdiThemeCache, GdiplusContext, PaintState};
+use crate::launcher::app_icons::LauncherIcons;
+#[cfg(windows)]
+use crate::launcher::paint::{paint_launcher, GdiThemeCache, GdiplusContext, PaintState, DOCK_CORNER_RADIUS_DIP};
 use crate::launcher::topmost_guard::{
     inspect_topmost_status, raise_launcher_to_topmost, GuardDecision, TopmostGuard,
     TOPMOST_DEBOUNCE_MS,
@@ -93,6 +95,7 @@ struct LauncherDragState {
 }
 
 struct BarSnapshot {
+    app_icons: Rc<LauncherIcons>,
     launcher_cfg: LauncherConfig,
     visible_scenes: Vec<Scene>,
     overflow_scenes: Vec<Scene>,
@@ -108,6 +111,7 @@ impl BarSnapshot {
         let (visible_scenes, overflow_scenes) = app.config.split_visible_and_overflow();
         let active_scene = app.state_mgr.active_scene_id();
         Self {
+            app_icons: Rc::new(LauncherIcons::from_config(&app.config)),
             launcher_cfg: app.config.launcher.clone(),
             active_in_overflow: overflow_scenes
                 .iter()
@@ -463,7 +467,7 @@ impl LauncherBarWindow {
         } else {
             HWND_NOTOPMOST
         };
-        let diameter = dip_to_px(CORNER_RADIUS_DIP * 2, self.dpi);
+        let diameter = dip_to_px(DOCK_CORNER_RADIUS_DIP * 2, self.dpi);
         self.applying_bounds = true;
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(z_hwnd), x, y, w, h, SWP_NOACTIVATE);
@@ -2059,6 +2063,7 @@ unsafe extern "system" fn bar_wndproc(
                                         bar.dpi,
                                         cursor_pt.x,
                                         cursor_pt.y,
+                                        bar.snapshot.app_icons.clone(),
                                     ) {
                                         let _ = SetCapture(hwnd);
                                         let _ = SetTimer(
@@ -2432,6 +2437,7 @@ unsafe extern "system" fn bar_wndproc(
                                     anchor_screen,
                                     work_area,
                                     dpi,
+                                    bar.snapshot.app_icons.clone(),
                                 );
                             }
                         }
@@ -2516,6 +2522,7 @@ unsafe extern "system" fn bar_wndproc(
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let paint_state = PaintState {
                     layout: &bar.layout,
+                    app_icons: &bar.snapshot.app_icons,
                     scene_state: &bar.snapshot.scene_state,
                     last_known_scene_id: bar.snapshot.last_known_scene_id.as_deref(),
                     active_in_overflow: bar.snapshot.active_in_overflow,
@@ -2559,6 +2566,7 @@ mod tests {
 
         let snapshot = |bar_transparency_percent| {
             Rc::new(BarSnapshot {
+                app_icons: Rc::new(LauncherIcons::default()),
                 launcher_cfg: LauncherConfig {
                     bar_transparency_percent,
                     always_on_top: false,
@@ -2613,6 +2621,7 @@ mod tests {
         config.launcher.always_on_top = false;
         let (visible_scenes, overflow_scenes) = config.split_visible_and_overflow();
         let snapshot = Rc::new(BarSnapshot {
+            app_icons: Rc::new(LauncherIcons::from_config(&config)),
             launcher_cfg: config.launcher,
             visible_scenes,
             overflow_scenes,

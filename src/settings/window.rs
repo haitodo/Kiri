@@ -6,6 +6,8 @@ use super::{
 };
 use crate::app::AppController;
 use crate::diagnostics::{log_error, log_info, log_warn};
+use crate::launcher::app_icons::AppIconCache;
+use crate::launcher::paint::GdiplusContext;
 use crate::platform::monitors::dip_to_px;
 use crate::platform::windows::apps_use_dark_theme;
 use serde::Deserialize;
@@ -64,6 +66,7 @@ const PAGE: &str = concat!(
 );
 const LOCAL_DOCUMENT: &str = "https://settings.kiri.invalid/";
 const LOCAL_BRAND_ICON: &str = "https://settings.kiri.invalid/icon.png";
+const LOCAL_APP_ICON: &str = "https://settings.kiri.invalid/app-icon/";
 
 thread_local! {
     // The message carries only the sender HWND; only our WebView callbacks enqueue requests.
@@ -208,6 +211,8 @@ pub struct SettingsWindow {
     icon_small: Cell<HICON>,
     icon_big: Cell<HICON>,
     editor: RefCell<Option<Editor>>,
+    app_icons: RefCell<AppIconCache>,
+    _gdiplus: GdiplusContext,
     page: Cell<SettingsPage>,
     palette: Cell<SettingsPalette>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
@@ -476,6 +481,8 @@ impl SettingsWindow {
                 icon_small: Cell::new(icon_small),
                 icon_big: Cell::new(icon_big),
                 editor: RefCell::new(None),
+                app_icons: RefCell::new(AppIconCache::default()),
+                _gdiplus: GdiplusContext::init(),
                 page: Cell::new(page),
                 palette: Cell::new(palette),
                 controller: RefCell::new(None),
@@ -657,6 +664,7 @@ impl SettingsWindow {
         let mut token = 0;
         // Serve the bundled page directly from memory. No loopback server or network requests.
         let environment = environment.clone();
+        let icon_owner = self.hwnd;
         view.AddWebResourceRequestedFilter(
             w!("*"),
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
@@ -669,7 +677,20 @@ impl SettingsWindow {
                 let mut uri = PWSTR::null();
                 args.Request()?.Uri(&mut uri)?;
                 let uri = CoTaskMemPWSTR::from(uri).to_string();
-                let response = if uri == LOCAL_DOCUMENT {
+                let app_icon = uri.strip_prefix(LOCAL_APP_ICON).and_then(|path| {
+                    let index = path.split('?').next()?.parse().ok()?;
+                    let window = Self::get(icon_owner)?;
+                    let icon = window.editor.try_borrow().ok()?.as_ref()?.representative_icon(index)?;
+                    window.app_icons.try_borrow_mut().ok()?.png_stream(&icon, 32)
+                });
+                let response = if let Some(stream) = app_icon {
+                    environment.CreateWebResourceResponse(
+                        &stream,
+                        200,
+                        w!("OK"),
+                        w!("Content-Type: image/png\r\nCache-Control: no-store"),
+                    )?
+                } else if uri == LOCAL_DOCUMENT {
                     let stream = SHCreateMemStream(Some(PAGE.as_bytes()))
                         .ok_or_else(WinError::from_thread)?;
                     environment.CreateWebResourceResponse(

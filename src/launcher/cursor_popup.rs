@@ -3,6 +3,7 @@
 mod paint;
 
 use self::paint::{PopupFonts, PopupPalette};
+use super::app_icons::LauncherIcons;
 use super::input::{point_in_rect, SceneWheel};
 use super::paint::{GdiThemeCache, GdiplusContext};
 use super::variant_fan::{FanAxis, FanOutcome, VariantFanHost, HOLD_OPEN_DELAY_MS};
@@ -11,6 +12,7 @@ use crate::platform::cursor_input::{PopupInput, WM_APP_CURSOR_POPUP_WHEEL, WM_AP
 use crate::platform::monitors::{clamp_and_snap_in_work_area, dip_to_px};
 use crate::platform::MonitorInfoData;
 use std::mem::size_of;
+use std::rc::Rc;
 use std::sync::Once;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -296,6 +298,7 @@ pub struct CursorPopup {
     owner: HWND,
     pub visible: bool,
     scenes: Vec<Scene>,
+    app_icons: Rc<LauncherIcons>,
     shortcuts: Vec<Shortcut>,
     active_scene_id: Option<String>,
     dpi: u32,
@@ -356,6 +359,7 @@ impl CursorPopup {
                 owner,
                 visible: false,
                 scenes: Vec::new(),
+                app_icons: Rc::new(LauncherIcons::default()),
                 shortcuts: Vec::new(),
                 active_scene_id: None,
                 dpi: 96,
@@ -389,6 +393,7 @@ impl CursorPopup {
         active_scene_id: Option<&str>,
     ) -> windows::core::Result<PopupInput> {
         self.scenes = config.ordered_scenes().into_iter().cloned().collect();
+        self.app_icons = Rc::new(LauncherIcons::from_config(config));
         self.shortcuts.clone_from(&config.shortcuts);
         self.active_scene_id = active_scene_id.map(str::to_owned);
         self.work_area = monitor.work_area;
@@ -600,6 +605,7 @@ impl CursorPopup {
                             self.work_area,
                             FanAxis::Vertical,
                             self.dpi,
+                            self.app_icons.clone(),
                         ) {
                             self.notify_fan_state(true);
                             return CursorKeyOutcome::Redrawn;
@@ -873,6 +879,7 @@ unsafe extern "system" fn window_proc(
                                     popup.dpi,
                                     pt.x,
                                     pt.y,
+                                    popup.app_icons.clone(),
                                 )
                             {
                                 let _ = SetCapture(hwnd);
@@ -1164,6 +1171,7 @@ mod tests {
                 .map(|name| crate::config::SceneVariant {
                     id: name.into(),
                     name: name.into(),
+                    representative_binding_id: None,
                     desktop_monitor_ids: Vec::new(),
                 })
                 .collect();

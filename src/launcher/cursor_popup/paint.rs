@@ -2,6 +2,7 @@
 
 use super::{win_rect, CursorPopup, Hit, CORNER_RADIUS_DIP};
 use crate::config::{RectData, ShortcutKind};
+use crate::launcher::paint::draw_scene_icon_in_square;
 use crate::platform::monitors::dip_to_px;
 use crate::platform::windows::apps_use_dark_theme;
 use std::ptr::null_mut;
@@ -17,10 +18,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::GdiPlus::{
     DashCapRound, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC,
     GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
-    GdipDeletePath, GdipDeletePen, GdipDrawImageRect, GdipDrawLines, GdipFillPath,
+    GdipDeletePath, GdipDeletePen, GdipDrawLines, GdipFillPath,
     GdipFillRectangleI, GdipSetInterpolationMode, GdipSetPenLineCap197819, GdipSetPenLineJoin,
     GdipSetSmoothingMode, GdipSetSolidFillColor, GpGraphics, GpSolidFill,
-    InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound, Ok as GpOk, PointF,
+    InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound, Ok as GpOk, PointF, RectF,
     SmoothingModeAntiAlias, UnitPixel,
 };
 
@@ -191,27 +192,20 @@ impl CursorPopup {
 
             let x = rect.left + (rect.width() - icon_size) / 2;
             let y = rect.top + px(6);
-            if let Some(image) = self.icon_cache.get_or_load_image(&scene.icon, self.dpi) {
-                let _ = GdipDrawImageRect(
-                    canvas.graphics,
-                    image,
-                    x as f32,
-                    y as f32,
-                    icon_size as f32,
-                    icon_size as f32,
-                );
-            } else {
-                let color = 0xFF00_0000 | if active { palette.accent } else { palette.text };
-                crate::launcher::paint::draw_builtin_icon_gdiplus(
-                    canvas.graphics,
-                    x as f32 + icon_size as f32 / 2.0,
-                    y as f32 + icon_size as f32 / 2.0,
-                    icon_size as f32 * 0.45,
-                    self.dpi,
-                    &scene.icon,
-                    color,
-                );
-            }
+            draw_scene_icon_in_square(
+                canvas.graphics,
+                &mut self.icon_cache,
+                RectF {
+                    X: x as f32,
+                    Y: y as f32,
+                    Width: icon_size as f32,
+                    Height: icon_size as f32,
+                },
+                &scene.icon,
+                icon_size as f32 * 0.45,
+                0xFF00_0000 | if active { palette.accent } else { palette.text },
+                self.app_icons.for_scene(scene),
+            );
             if scene.variants.len() > 1 {
                 let badge_color = 0xB800_0000 | if active { palette.accent } else { palette.muted };
                 let badge_rect = RectData {

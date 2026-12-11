@@ -257,11 +257,13 @@ mod tests {
             SceneVariant {
                 id: "antigravity".into(),
                 name: "Antigravity".into(),
+                representative_binding_id: None,
                 desktop_monitor_ids: Vec::new(),
             },
             SceneVariant {
                 id: "codex".into(),
                 name: "Codex".into(),
+                representative_binding_id: None,
                 desktop_monitor_ids: Vec::new(),
             },
         ];
@@ -1402,11 +1404,13 @@ mod tests {
             SceneVariant {
                 id: "desktop".into(),
                 name: "Desktop".into(),
+                representative_binding_id: None,
                 desktop_monitor_ids: vec![left.into()],
             },
             SceneVariant {
                 id: "apps".into(),
                 name: "Apps".into(),
+                representative_binding_id: None,
                 desktop_monitor_ids: Vec::new(),
             },
         ];

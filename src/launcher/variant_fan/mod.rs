@@ -13,9 +13,13 @@ use self::window::VariantFanWindow;
 #[cfg(windows)]
 use crate::config::{RectData, Scene};
 #[cfg(windows)]
+use crate::launcher::app_icons::LauncherIcons;
+#[cfg(windows)]
 use crate::launcher::paint::GdiplusContext;
 #[cfg(windows)]
 use crate::platform::monitors::dip_to_px;
+#[cfg(windows)]
+use std::rc::Rc;
 
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +36,7 @@ pub enum FanOutcome {
 #[cfg(windows)]
 struct ActiveFanSession {
     scene: Scene,
+    app_icons: Rc<LauncherIcons>,
     preferred_index: Option<usize>,
     layout: FanLayout,
     dpi: u32,
@@ -86,6 +91,7 @@ impl VariantFanHost {
         work_area: RectData,
         axis: FanAxis,
         dpi: u32,
+        app_icons: Rc<LauncherIcons>,
     ) -> Option<ActiveFanSession> {
         if scene.variants.len() < 2 {
             return None;
@@ -101,13 +107,14 @@ impl VariantFanHost {
             .and_then(|pref| scene.variants.iter().position(|v| v.id == pref.id));
         Some(ActiveFanSession {
             scene: scene.clone(),
+            app_icons,
             preferred_index,
             layout,
             dpi,
         })
     }
 
-    pub fn begin_press(
+    pub(super) fn begin_press(
         &mut self,
         scene: &Scene,
         anchor_screen: RectData,
@@ -116,10 +123,11 @@ impl VariantFanHost {
         dpi: u32,
         press_x: i32,
         press_y: i32,
+        app_icons: Rc<LauncherIcons>,
     ) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
 
-        let Some(session) = self.build_session(scene, anchor_screen, work_area, axis, dpi) else {
+        let Some(session) = self.build_session(scene, anchor_screen, work_area, axis, dpi, app_icons) else {
             return false;
         };
         let (sys_dx, sys_dy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
@@ -136,15 +144,16 @@ impl VariantFanHost {
         true
     }
 
-    pub fn open_sticky_keyboard(
+    pub(super) fn open_sticky_keyboard(
         &mut self,
         scene: &Scene,
         anchor_screen: RectData,
         work_area: RectData,
         axis: FanAxis,
         dpi: u32,
+        app_icons: Rc<LauncherIcons>,
     ) -> bool {
-        let Some(session) = self.build_session(scene, anchor_screen, work_area, axis, dpi) else {
+        let Some(session) = self.build_session(scene, anchor_screen, work_area, axis, dpi, app_icons) else {
             return false;
         };
         let initial = session.preferred_index.or(Some(0));
@@ -228,11 +237,12 @@ impl VariantFanHost {
             return;
         };
         let scene = session.scene.clone();
+        let app_icons = session.app_icons.clone();
         let layout = session.layout.clone();
         let preferred = session.preferred_index;
         let dpi = session.dpi;
         if let Some(window) = self.ensure_window() {
-            window.render(&scene, &layout, selected, preferred, dpi);
+            window.render(&scene, &layout, selected, preferred, dpi, &app_icons);
         }
     }
 
