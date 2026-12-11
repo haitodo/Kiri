@@ -22,16 +22,40 @@ use crate::launcher::app_icons::LauncherIcons;
 use crate::launcher::paint::GdiplusContext;
 #[cfg(windows)]
 use crate::platform::monitors::dip_to_px;
-use crate::platform::WindowSystem;
+use crate::platform::{WindowInstance, WindowSystem};
 use crate::scenes::bindings::BindingResolver;
+use std::cell::OnceCell;
 #[cfg(windows)]
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowStatus {
+pub(super) enum WindowStatus {
     Open,
     Missing,
     Unknown,
+}
+
+pub(super) type WindowSnapshot = OnceCell<Option<Vec<WindowInstance>>>;
+
+impl WindowStatus {
+    pub(super) fn for_binding(
+        binding: Option<&WindowBinding>,
+        resolver: &BindingResolver,
+        sys: &dyn WindowSystem,
+        snapshot: &WindowSnapshot,
+    ) -> Self {
+        let Some(binding) = binding else {
+            return Self::Unknown;
+        };
+        let Some(windows) = snapshot.get_or_init(|| sys.enumerate_windows_for_matching()) else {
+            return Self::Unknown;
+        };
+        if resolver.has_matching_window(binding, windows) {
+            Self::Open
+        } else {
+            Self::Missing
+        }
+    }
 }
 
 fn window_statuses(
@@ -39,26 +63,17 @@ fn window_statuses(
     bindings: &[WindowBinding],
     resolver: &BindingResolver,
     sys: &dyn WindowSystem,
+    snapshot: &WindowSnapshot,
 ) -> Vec<WindowStatus> {
-    let representatives: Vec<_> = scene
-        .variants
+    scene.variants
         .iter()
-        .map(|variant| representative_binding(scene, Some(&variant.id), bindings))
-        .collect();
-    if representatives.iter().all(Option::is_none) {
-        return vec![WindowStatus::Unknown; representatives.len()];
-    }
-    let Some(windows) = sys.enumerate_windows_for_matching() else {
-        return vec![WindowStatus::Unknown; representatives.len()];
-    };
-    representatives
-        .into_iter()
-        .map(|representative| match representative {
-            // This is presence on the current desktop. The switch resolves target
-            // monitors, ambiguous matches and any windows shared with other variants.
-            Some(binding) if resolver.has_matching_window(binding, &windows) => WindowStatus::Open,
-            Some(_) => WindowStatus::Missing,
-            None => WindowStatus::Unknown,
+        .map(|variant| {
+            WindowStatus::for_binding(
+                representative_binding(scene, Some(&variant.id), bindings),
+                resolver,
+                sys,
+                snapshot,
+            )
         })
         .collect()
 }
@@ -280,8 +295,9 @@ impl VariantFanHost {
         bindings: &[WindowBinding],
         resolver: &BindingResolver,
         sys: &dyn WindowSystem,
+        snapshot: &WindowSnapshot,
     ) {
-        if self.snapshot_window_status(bindings, resolver, sys) {
+        if self.snapshot_window_status(bindings, resolver, sys, snapshot) {
             self.render_current();
         }
     }
@@ -291,6 +307,7 @@ impl VariantFanHost {
         bindings: &[WindowBinding],
         resolver: &BindingResolver,
         sys: &dyn WindowSystem,
+        snapshot: &WindowSnapshot,
     ) -> bool {
         if !self.is_visible() {
             return false;
@@ -301,7 +318,13 @@ impl VariantFanHost {
         if session.window_statuses.is_some() {
             return false;
         }
-        session.window_statuses = Some(window_statuses(&session.scene, bindings, resolver, sys));
+        session.window_statuses = Some(window_statuses(
+            &session.scene,
+            bindings,
+            resolver,
+            sys,
+            snapshot,
+        ));
         true
     }
 

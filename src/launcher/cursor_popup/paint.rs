@@ -1,9 +1,9 @@
 //! Paint the cursor launcher's panel, scene tiles, and shortcut rows.
 
-use super::{win_rect, CursorPopup, Hit, CORNER_RADIUS_DIP};
+use super::{win_rect, CursorPopup, Hit, WindowStatus, CORNER_RADIUS_DIP};
 use crate::config::{RectData, ShortcutKind};
 use crate::launcher::layered_frame::LayeredFrame;
-use crate::launcher::paint::{draw_scene_icon_in_square, draw_scene_warning_dot, draw_variant_badge};
+use crate::launcher::paint::{draw_scene_icon_in_square, draw_variant_badge, fill_circle};
 use crate::platform::monitors::dip_to_px;
 use crate::platform::windows::apps_use_dark_theme;
 use std::ptr::null_mut;
@@ -38,6 +38,8 @@ pub(super) struct PopupPalette {
     active: u32,
     accent: u32,
     active_border: u32,
+    window_open: u32,
+    window_missing: u32,
 }
 
 impl PopupPalette {
@@ -51,6 +53,8 @@ impl PopupPalette {
         active: 0xe3eeff,
         accent: 0x0f52a0,
         active_border: 0x91b3e2,
+        window_open: 0xFF0B783D,
+        window_missing: 0xFF778293,
     };
     const DARK: Self = Self {
         surface: 0x20242c,
@@ -62,6 +66,8 @@ impl PopupPalette {
         active: 0x283f60,
         accent: 0xbdd8ff,
         active_border: 0x5b83bc,
+        window_open: 0xFF5CF29B,
+        window_missing: 0xFF8490A3,
     };
 
     pub(super) fn system() -> Self {
@@ -204,14 +210,24 @@ impl CursorPopup {
                 0xFF00_0000 | if active { palette.accent } else { palette.text },
                 self.app_icons.for_scene(scene),
             );
-            let has_warning = self.warning_scene_ids.contains(&scene.id);
-            if has_warning {
-                draw_scene_warning_dot(canvas.graphics, rect, self.dpi);
+            let window_color = match self.scene_window_statuses.get(index) {
+                Some(WindowStatus::Open) => Some(palette.window_open),
+                Some(WindowStatus::Missing) => Some(palette.window_missing),
+                Some(WindowStatus::Unknown) | None => None,
+            };
+            if let Some(color) = window_color {
+                fill_circle(
+                    canvas.graphics,
+                    (rect.right - px(7)) as f32,
+                    (rect.top + px(7)) as f32,
+                    px(3) as f32,
+                    color,
+                );
             }
             if scene.variants.len() > 1 {
                 let badge_color = 0xB800_0000 | if active { palette.accent } else { palette.muted };
                 let badge_rect = RectData {
-                    right: rect.right - if has_warning { px(9) } else { 0 },
+                    right: rect.right - if window_color.is_some() { px(8) } else { 0 },
                     bottom: rect.top + px(11),
                     ..rect
                 };

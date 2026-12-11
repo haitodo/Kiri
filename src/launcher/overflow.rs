@@ -10,18 +10,19 @@
 
 use crate::config::{RectData, Scene, WindowBinding};
 use crate::launcher::app_icons::LauncherIcons;
-use crate::launcher::input::CORNER_RADIUS_DIP;
+use crate::launcher::input::{SceneWheel, CORNER_RADIUS_DIP};
 #[cfg(windows)]
 use crate::launcher::layered_frame::LayeredFrame;
 use crate::launcher::paint::{
-    colors, draw_rounded_rect_border_gdiplus, draw_scene_icon, draw_scene_warning_dot,
-    draw_variant_badge, fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
+    colors, draw_rounded_rect_border_gdiplus, draw_scene_icon, draw_variant_badge,
+    fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
 };
-use crate::launcher::variant_fan::{FanAxis, FanOutcome, VariantFanHost, HOLD_OPEN_DELAY_MS};
+use crate::launcher::variant_fan::{
+    FanAxis, FanOutcome, VariantFanHost, WindowSnapshot, HOLD_OPEN_DELAY_MS,
+};
 use crate::platform::monitors::dip_to_px;
 use crate::platform::WindowSystem;
 use crate::scenes::bindings::BindingResolver;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 /// Custom message sent to the main launcher HWND when an overflow scene item is selected.
@@ -37,6 +38,12 @@ const ROW_HEIGHT_DIP: i32 = 34;
 const POPUP_WIDTH_DIP: i32 = 176;
 const POPUP_PAD_DIP: i32 = 5;
 
+fn overflow_content_height(item_count: usize, dpi: u32) -> i32 {
+    let rows = i32::try_from(item_count.max(1)).unwrap_or(i32::MAX);
+    rows.saturating_mul(dip_to_px(ROW_HEIGHT_DIP, dpi))
+        .saturating_add(2 * dip_to_px(POPUP_PAD_DIP, dpi))
+}
+
 /// Compute the screen rectangle for the overflow popup so it stays within `work_area` (Section 2.3).
 pub fn compute_overflow_popup_rect(
     anchor_screen_rect: RectData,
@@ -44,10 +51,8 @@ pub fn compute_overflow_popup_rect(
     dpi: u32,
     work_area: RectData,
 ) -> RectData {
-    let pad = dip_to_px(POPUP_PAD_DIP, dpi);
-    let row_h = dip_to_px(ROW_HEIGHT_DIP, dpi);
-    let width = dip_to_px(POPUP_WIDTH_DIP, dpi);
-    let height = pad * 2 + (item_count.max(1) as i32) * row_h;
+    let width = dip_to_px(POPUP_WIDTH_DIP, dpi).min(work_area.width().max(0));
+    let height = overflow_content_height(item_count, dpi).min(work_area.height().max(0));
     let gap = dip_to_px(4, dpi);
 
     // Prefer opening below the anchor button; if it overflows bottom of work_area, open above
@@ -83,10 +88,14 @@ pub struct OverflowPopup {
     scenes: Vec<Scene>,
     app_icons: Rc<LauncherIcons>,
     active_scene_id: Option<String>,
-    warning_scene_ids: Rc<HashSet<String>>,
     hovered_idx: Option<usize>,
     pressed: Option<usize>,
     tracking_leave: bool,
+    window_width: i32,
+    width: i32,
+    height: i32,
+    scroll: i32,
+    wheel: SceneWheel,
     dpi: u32,
     font_dpi: u32,
     font: windows::Win32::Graphics::Gdi::HFONT,
@@ -147,7 +156,7 @@ impl OverflowPopup {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, LoadCursorW, RegisterClassW, SetWindowLongPtrW, CS_DROPSHADOW,
             CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, WNDCLASSW, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
         };
 
         static REGISTER_ONCE: Once = Once::new();
@@ -174,10 +183,14 @@ impl OverflowPopup {
                 scenes: Vec::new(),
                 app_icons: Rc::new(LauncherIcons::default()),
                 active_scene_id: None,
-                warning_scene_ids: Rc::default(),
                 hovered_idx: None,
                 pressed: None,
                 tracking_leave: false,
+                window_width: 0,
+                width: 0,
+                height: 0,
+                scroll: 0,
+                wheel: SceneWheel::default(),
                 dpi: 96,
                 font_dpi: 96,
                 font: create_popup_font(96),
@@ -191,7 +204,7 @@ impl OverflowPopup {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 class_name,
                 w!(""),
-                WS_POPUP,
+                WS_POPUP | WS_VSCROLL,
                 0,
                 0,
                 10,
@@ -221,8 +234,12 @@ impl OverflowPopup {
         resolver: &BindingResolver,
         sys: &dyn WindowSystem,
     ) {
-        self.variant_fan
-            .populate_window_status(bindings, resolver, sys);
+        self.variant_fan.populate_window_status(
+            bindings,
+            resolver,
+            sys,
+            &WindowSnapshot::default(),
+        );
     }
 
     fn apply_fan_update(&mut self, update: impl FnOnce(&mut VariantFanHost) -> FanOutcome) -> bool {
@@ -267,15 +284,6 @@ impl OverflowPopup {
         }
     }
 
-    pub(super) fn update_warning_scenes(&mut self, warning_scene_ids: Rc<HashSet<String>>) {
-        if self.visible && self.warning_scene_ids != warning_scene_ids {
-            self.warning_scene_ids = warning_scene_ids;
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
-            }
-        }
-    }
-
     pub(super) fn toggle_or_show(
         &mut self,
         scenes: Vec<Scene>,
@@ -284,11 +292,13 @@ impl OverflowPopup {
         work_area: RectData,
         dpi: u32,
         app_icons: Rc<LauncherIcons>,
-        warning_scene_ids: Rc<HashSet<String>>,
     ) {
+        use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Gdi::InvalidateRect;
+        use windows::Win32::UI::Controls::SetScrollInfo;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNOACTIVATE,
+            GetClientRect, SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, SB_VERT, SCROLLINFO,
+            SIF_PAGE, SIF_POS, SIF_RANGE, SWP_NOACTIVATE, SW_SHOWNOACTIVATE,
         };
 
         if self.visible {
@@ -300,10 +310,12 @@ impl OverflowPopup {
         }
 
         let rc = compute_overflow_popup_rect(anchor_screen_rect, scenes.len(), dpi, work_area);
+        if rc.width() <= 0 || rc.height() <= 0 {
+            return;
+        }
         self.scenes = scenes;
         self.app_icons = app_icons;
         self.active_scene_id = active_scene_id;
-        self.warning_scene_ids = warning_scene_ids;
         self.work_area = work_area;
         self.dpi = dpi.max(96);
         self.theme.ensure_dpi(self.dpi);
@@ -322,10 +334,25 @@ impl OverflowPopup {
         self.hovered_idx = None;
         self.pressed = None;
         self.tracking_leave = false;
-        self.visible = true;
+        self.window_width = rc.width();
+        self.scroll = 0;
+        self.wheel = SceneWheel::default();
 
         unsafe {
-            let _ = SetWindowPos(
+            SetScrollInfo(
+                self.hwnd,
+                SB_VERT,
+                &SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                    nMax: overflow_content_height(self.scenes.len(), self.dpi) - 1,
+                    nPage: rc.height() as u32,
+                    ..Default::default()
+                },
+                false,
+            );
+            let mut client = RECT::default();
+            if SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
                 rc.left,
@@ -333,7 +360,15 @@ impl OverflowPopup {
                 rc.width(),
                 rc.height(),
                 SWP_NOACTIVATE,
-            );
+            )
+            .is_err()
+                || GetClientRect(self.hwnd, &mut client).is_err()
+            {
+                return;
+            }
+            self.width = client.right;
+            self.height = client.bottom;
+            self.visible = true;
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             // Fallback outside-close timer while popup is open
@@ -341,49 +376,115 @@ impl OverflowPopup {
         }
     }
 
-    fn row_at_y(&self, y: i32) -> Option<usize> {
+    fn row_height(&self) -> i32 {
+        dip_to_px(ROW_HEIGHT_DIP, self.dpi)
+    }
+
+    fn viewport(&self) -> RectData {
         let pad = dip_to_px(POPUP_PAD_DIP, self.dpi);
-        let row_h = dip_to_px(ROW_HEIGHT_DIP, self.dpi).max(1);
-        if y < pad {
-            return None;
+        RectData {
+            left: pad,
+            top: pad,
+            right: self.width - pad,
+            bottom: self.height - pad,
         }
-        let idx = ((y - pad) / row_h) as usize;
-        if idx < self.scenes.len() {
-            Some(idx)
-        } else {
-            None
+    }
+
+    fn visible_rows(&self) -> std::ops::Range<usize> {
+        let viewport = self.viewport();
+        if viewport.width() <= 0 || viewport.height() <= 0 {
+            return 0..0;
+        }
+        let row_height = self.row_height();
+        let first = (self.scroll / row_height) as usize;
+        let last = ((self.scroll + viewport.height() - 1) / row_height) as usize;
+        first..(last + 1).min(self.scenes.len())
+    }
+
+    fn row_view_rect(&self, index: usize) -> RectData {
+        let viewport = self.viewport();
+        let top = viewport.top + (index as i32) * self.row_height() - self.scroll;
+        RectData {
+            left: viewport.left,
+            top,
+            right: viewport.right,
+            bottom: top + self.row_height(),
         }
     }
 
     fn row_screen_rect(&self, index: usize) -> Option<RectData> {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-        if index >= self.scenes.len() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        if !self.visible_rows().contains(&index) {
             return None;
         }
-        let mut win_rc = RECT::default();
-        unsafe { GetWindowRect(self.hwnd, &mut win_rc).ok()? };
-        let pad = dip_to_px(POPUP_PAD_DIP, self.dpi);
-        let row_h = dip_to_px(ROW_HEIGHT_DIP, self.dpi);
-        let width = dip_to_px(POPUP_WIDTH_DIP, self.dpi);
-        let top = win_rc.top + pad + index as i32 * row_h;
+        let row = self.row_view_rect(index);
+        let viewport = self.viewport();
+        let mut origin = POINT::default();
+        if !unsafe { ClientToScreen(self.hwnd, &mut origin) }.as_bool() {
+            return None;
+        }
         Some(RectData {
-            left: win_rc.left + pad,
-            top,
-            right: win_rc.left + width - pad,
-            bottom: top + row_h,
+            left: origin.x + row.left,
+            top: origin.y + row.top.max(viewport.top),
+            right: origin.x + row.right,
+            bottom: origin.y + row.bottom.min(viewport.bottom),
         })
     }
 
     fn hit_test(&self, lparam: windows::Win32::Foundation::LPARAM) -> Option<usize> {
         let x = lparam.0 as i16 as i32;
         let y = (lparam.0 >> 16) as i16 as i32;
-        let width = dip_to_px(POPUP_WIDTH_DIP, self.dpi);
-        let pad = dip_to_px(POPUP_PAD_DIP, self.dpi);
-        if x < pad || x >= width - pad {
+        let viewport = self.viewport();
+        if !crate::launcher::input::point_in_rect(x, y, &viewport) {
             return None;
         }
-        self.row_at_y(y)
+        let index = ((y - viewport.top + self.scroll) / self.row_height()) as usize;
+        (index < self.scenes.len()).then_some(index)
+    }
+
+    fn max_scroll(&self) -> i32 {
+        (overflow_content_height(self.scenes.len(), self.dpi) - self.height).max(0)
+    }
+
+    fn scroll_to(&mut self, requested: i32) {
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
+        use windows::Win32::UI::Controls::SetScrollInfo;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+        use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SB_VERT, SCROLLINFO, SIF_POS};
+
+        let next = requested.clamp(0, self.max_scroll());
+        if next == self.scroll {
+            return;
+        }
+        self.scroll = next;
+        self.hovered_idx = None;
+        self.pressed = None;
+        let cancel_fan = self.variant_fan.is_active();
+        if cancel_fan {
+            self.variant_fan.cancel();
+        }
+        let hwnd = self.hwnd;
+        unsafe {
+            if cancel_fan {
+                let _ = KillTimer(Some(hwnd), TIMER_OVERFLOW_FAN_HOLD);
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            SetScrollInfo(
+                hwnd,
+                SB_VERT,
+                &SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_POS,
+                    nPos: next,
+                    ..Default::default()
+                },
+                true,
+            );
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
@@ -394,28 +495,47 @@ unsafe extern "system" fn overflow_wndproc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::{COLORREF, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, DrawTextW, EndPaint, GetStockObject, InvalidateRect, SelectObject,
-        SetBkMode, SetTextColor, DEFAULT_GUI_FONT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-        DT_SINGLELINE, DT_VCENTER, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, DrawTextW, EndPaint, GetStockObject, IntersectClipRect, InvalidateRect,
+        RestoreDC, SaveDC, SelectObject, SetBkMode, SetTextColor, DEFAULT_GUI_FONT,
+        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ,
+        PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::Graphics::GdiPlus::{
-        GdipCreateFromHDC, GdipDeleteGraphics, GdipSetInterpolationMode, GdipSetSmoothingMode,
-        GpGraphics, InterpolationModeHighQualityBicubic, Ok as GpOk, SmoothingModeAntiAlias,
+        CombineModeReplace, GdipCreateFromHDC, GdipDeleteGraphics, GdipSetClipRectI,
+        GdipSetInterpolationMode, GdipSetSmoothingMode, GpGraphics, InterpolationModeHighQualityBicubic,
+        Ok as GpOk, SmoothingModeAntiAlias,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-        KillTimer, PostMessageW, SetTimer, GWLP_USERDATA, MA_NOACTIVATE, WM_CAPTURECHANGED,
-        WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+        DefWindowProcW, GetCursorPos, GetScrollInfo, GetWindowLongPtrW, GetWindowRect, KillTimer,
+        PostMessageW, SetTimer, GWLP_USERDATA, MA_NOACTIVATE, PRF_NONCLIENT, SB_BOTTOM, SB_LINEDOWN,
+        SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
+        SCROLLBAR_COMMAND, SCROLLINFO, SIF_TRACKPOS, WM_CAPTURECHANGED, WM_DPICHANGED,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
+        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_PRINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+        WM_VSCROLL,
     };
     const WM_MOUSELEAVE: u32 = 0x02A3;
 
     let res = std::panic::catch_unwind(|| {
+        // Scrollbar handling by Win32 can synchronously send messages to this window.
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_DPICHANGED => return LRESULT(0),
+            WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN => {
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return result;
+            }
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN
+            | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_TIMER | WM_MOUSEWHEEL | WM_VSCROLL
+            | WM_PAINT => {}
+            _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverflowPopup;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -423,8 +543,6 @@ unsafe extern "system" fn overflow_wndproc(
         let popup = &mut *ptr;
 
         match msg {
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_DPICHANGED => LRESULT(0),
             WM_MOUSEMOVE => {
                 if popup.variant_fan.is_active() {
                     let mut pt = POINT::default();
@@ -444,8 +562,7 @@ unsafe extern "system" fn overflow_wndproc(
                     };
                     popup.tracking_leave = TrackMouseEvent(&mut tme).is_ok();
                 }
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let new_hover = popup.row_at_y(y);
+                let new_hover = popup.hit_test(lparam);
                 if new_hover != popup.hovered_idx {
                     popup.hovered_idx = new_hover;
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -630,6 +747,7 @@ unsafe extern "system" fn overflow_wndproc(
                 if wparam.0 == TIMER_OVERFLOW_MOUSE_CHECK
                     && popup.visible
                     && !popup.variant_fan.is_active()
+                    && GetCapture() != hwnd
                 {
                     let mut pt = POINT::default();
                     let mut win_rc = RECT::default();
@@ -646,15 +764,60 @@ unsafe extern "system" fn overflow_wndproc(
                 }
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL => {
+                let x = lparam.0 as i16 as i32;
+                let y = (lparam.0 >> 16) as i16 as i32;
+                let mut bounds = RECT::default();
+                if popup.visible
+                    && popup.max_scroll() > 0
+                    && GetWindowRect(hwnd, &mut bounds).is_ok()
+                    && (bounds.left..bounds.right).contains(&x)
+                    && (bounds.top..bounds.bottom).contains(&y)
+                {
+                    let steps = popup.wheel.steps((wparam.0 >> 16) as i16);
+                    popup.scroll_to(popup.scroll.saturating_add(steps * popup.row_height()));
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_VSCROLL => {
+                if !popup.visible {
+                    return LRESULT(0);
+                }
+                let page = popup.viewport().height().max(1);
+                let next = match SCROLLBAR_COMMAND((wparam.0 & 0xffff) as i32) {
+                    SB_LINEUP => popup.scroll - popup.row_height(),
+                    SB_LINEDOWN => popup.scroll.saturating_add(popup.row_height()),
+                    SB_PAGEUP => popup.scroll - page,
+                    SB_PAGEDOWN => popup.scroll.saturating_add(page),
+                    SB_TOP => 0,
+                    SB_BOTTOM => popup.max_scroll(),
+                    SB_THUMBTRACK | SB_THUMBPOSITION => {
+                        let mut info = SCROLLINFO {
+                            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                            fMask: SIF_TRACKPOS,
+                            ..Default::default()
+                        };
+                        if GetScrollInfo(hwnd, SB_VERT, &mut info).is_err() {
+                            return LRESULT(0);
+                        }
+                        info.nTrackPos
+                    }
+                    _ => return LRESULT(0),
+                };
+                popup.scroll_to(next);
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
-                let mut client_rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut client_rc);
-                let w = (client_rc.right - client_rc.left).max(1);
-                let h = (client_rc.bottom - client_rc.top).max(1);
-
+                if !popup.visible {
+                    return LRESULT(0);
+                }
+                let w = popup.window_width;
+                let h = popup.height;
                 let Some(frame) = LayeredFrame::new(w, h, colors::BG_ARGB) else {
                     return LRESULT(0);
                 };
@@ -668,8 +831,9 @@ unsafe extern "system" fn overflow_wndproc(
 
                 let _ = SetBkMode(mem_dc, TRANSPARENT);
 
-                let pad = dip_to_px(POPUP_PAD_DIP, popup.dpi);
-                let row_h = dip_to_px(ROW_HEIGHT_DIP, popup.dpi);
+                let viewport = popup.viewport();
+                let rows = popup.visible_rows();
+                let row_h = popup.row_height();
                 let scale = popup.dpi as f32 / 96.0;
                 let outer_r = (CORNER_RADIUS_DIP as f32 * scale).max(4.0);
                 let row_r = ((CORNER_RADIUS_DIP - 1) as f32 * scale).max(3.5);
@@ -692,10 +856,20 @@ unsafe extern "system" fn overflow_wndproc(
                         stroke,
                     );
 
-                    for (idx, scene) in popup.scenes.iter().enumerate() {
-                        let top = pad + (idx as i32) * row_h;
-                        let row_left = pad;
-                        let row_right = client_rc.right - pad;
+                    let _ = GdipSetClipRectI(
+                        graphics,
+                        viewport.left,
+                        viewport.top,
+                        viewport.width(),
+                        viewport.height(),
+                        CombineModeReplace,
+                    );
+                    for idx in rows.clone() {
+                        let scene = &popup.scenes[idx];
+                        let row = popup.row_view_rect(idx);
+                        let top = row.top;
+                        let row_left = row.left;
+                        let row_right = row.right;
                         let row_w = (row_right - row_left).max(1) as f32;
                         let row_hf = (row_h - dip_to_px(2, popup.dpi)).max(1) as f32;
                         let row_y = (top + dip_to_px(1, popup.dpi)) as f32;
@@ -788,9 +962,6 @@ unsafe extern "system" fn overflow_wndproc(
                             popup.dpi,
                             popup.app_icons.for_scene(scene),
                         );
-                        if popup.warning_scene_ids.contains(&scene.id) {
-                            draw_scene_warning_dot(graphics, icon_box, popup.dpi);
-                        }
                         if scene.variants.len() > 1 {
                             let badge_rc = RectData {
                                 left: row_right - dip_to_px(18, popup.dpi),
@@ -811,8 +982,15 @@ unsafe extern "system" fn overflow_wndproc(
                 }
 
                 // Second pass (GDI ClearType): scene labels & active checkmark
-                for (idx, scene) in popup.scenes.iter().enumerate() {
-                    let top = pad + (idx as i32) * row_h;
+                let saved_dc = SaveDC(mem_dc);
+                if saved_dc != 0 {
+                    let _ = IntersectClipRect(
+                        mem_dc, viewport.left, viewport.top, viewport.right, viewport.bottom,
+                    );
+                }
+                for idx in rows {
+                    let scene = &popup.scenes[idx];
+                    let top = popup.row_view_rect(idx).top;
                     let is_active = popup.active_scene_id.as_deref() == Some(scene.id.as_str());
                     let text_rgb = if is_active {
                         COLORREF(0x00FF_FFFF)
@@ -826,9 +1004,9 @@ unsafe extern "system" fn overflow_wndproc(
                     } else {
                         dip_to_px(8, popup.dpi)
                     };
-                    let content_right = client_rc.right - pad;
+                    let content_right = viewport.right;
                     let mut text_rc = RECT {
-                        left: pad + dip_to_px(32, popup.dpi),
+                        left: viewport.left + dip_to_px(32, popup.dpi),
                         top,
                         right: content_right - right_pad,
                         bottom: top + row_h,
@@ -859,7 +1037,18 @@ unsafe extern "system" fn overflow_wndproc(
                     }
                 }
 
+                if saved_dc != 0 {
+                    let _ = RestoreDC(mem_dc, saved_dc);
+                }
                 let _ = SelectObject(mem_dc, old_font);
+                if popup.width < popup.window_width {
+                    DefWindowProcW(
+                        hwnd,
+                        WM_PRINT,
+                        WPARAM(mem_dc.0 as usize),
+                        LPARAM(PRF_NONCLIENT as isize),
+                    );
+                }
                 let _ = frame.present(hwnd, dip_to_px(CORNER_RADIUS_DIP, popup.dpi), 255);
                 LRESULT(0)
             }

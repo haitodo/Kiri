@@ -11,7 +11,7 @@ use crate::config::{AppConfig, LayoutSnapshot, RectData, SavedWindowLayoutEntry}
 use crate::platform::WindowSystem;
 use crate::scenes::bindings::{BindingResolution, BindingResolver};
 
-/// Capture the current layout of all resolved windows belonging to `scene_id` on `target_monitor_id`.
+/// Capture the layout of resolved scene windows, if any, on `target_monitor_id`.
 pub fn capture_scene_layout(
     scene_id: &str,
     variant_id: Option<&str>,
@@ -50,6 +50,10 @@ pub fn capture_scene_layout(
                 maximized: win.is_maximized,
             });
         }
+    }
+
+    if entries.is_empty() {
+        return None;
     }
 
     Some(LayoutSnapshot {

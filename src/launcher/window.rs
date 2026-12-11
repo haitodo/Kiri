@@ -43,7 +43,9 @@ use crate::launcher::topmost_guard::{
     inspect_topmost_status, raise_launcher_to_topmost, GuardDecision, TopmostGuard,
     TOPMOST_DEBOUNCE_MS,
 };
-use crate::launcher::variant_fan::{FanAxis, FanOutcome, VariantFanHost, HOLD_OPEN_DELAY_MS};
+use crate::launcher::variant_fan::{
+    FanAxis, FanOutcome, VariantFanHost, WindowSnapshot, HOLD_OPEN_DELAY_MS,
+};
 use crate::platform::cursor_input::{
     CursorInput, WM_APP_CANCEL_VARIANT_FAN, WM_APP_CURSOR_POPUP_KEY, WM_APP_CURSOR_POPUP_WHEEL,
     WM_APP_DISMISS_CURSOR_POPUP, WM_APP_SHOW_CURSOR_POPUP,
@@ -65,7 +67,7 @@ use crate::settings::{
     SettingsPage,
 };
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -108,7 +110,6 @@ struct BarSnapshot {
     last_known_scene_id: Option<String>,
     active_in_overflow: bool,
     warning_count: usize,
-    warning_scene_ids: Rc<HashSet<String>>,
 }
 
 impl BarSnapshot {
@@ -127,7 +128,6 @@ impl BarSnapshot {
             scene_state: app.state_mgr.state().clone(),
             last_known_scene_id: app.state_mgr.last_known_scene_id().map(str::to_owned),
             warning_count: app.warning_count(),
-            warning_scene_ids: Rc::new(app.scene_warnings.keys().cloned().collect()),
         }
     }
 
@@ -393,9 +393,6 @@ impl LauncherBarWindow {
     }
 
     fn apply_snapshot(&mut self, snapshot: Rc<BarSnapshot>) {
-        if let Some(overflow) = &mut self.overflow_popup {
-            overflow.update_warning_scenes(snapshot.warning_scene_ids.clone());
-        }
         self.snapshot = snapshot;
         self.layout = self.snapshot.compute_layout(self.dpi);
         self.invalidate();
@@ -426,7 +423,6 @@ impl LauncherBarWindow {
             active_in_overflow: self.snapshot.active_in_overflow,
             hovered: &self.hovered,
             pressed: &self.pressed,
-            warning_scene_ids: &self.snapshot.warning_scene_ids,
         };
         paint_launcher(frame.dc, &mut self.theme, &state);
         frame
@@ -918,15 +914,10 @@ impl LauncherWindowHost {
     }
 
     fn refresh_all_bars_snapshot(&mut self) {
-        if self.bars.is_empty()
-            && !self.cursor_popup.as_ref().is_some_and(|popup| popup.visible)
-        {
+        if self.bars.is_empty() {
             return;
         }
         let snapshot = Rc::new(BarSnapshot::from_app(&self.app));
-        if let Some(popup) = &mut self.cursor_popup {
-            popup.update_warning_scenes(snapshot.warning_scene_ids.clone());
-        }
         for bar in &mut self.bars {
             bar.apply_snapshot(snapshot.clone());
         }
@@ -1125,13 +1116,13 @@ impl LauncherWindowHost {
             }
         }
         if let Some(popup) = &mut self.cursor_popup {
-            let warning_scene_ids = Rc::new(self.app.scene_warnings.keys().cloned().collect());
             match popup.show(
                 cursor,
                 monitor,
                 &self.app.config,
                 self.app.state_mgr.active_scene_id(),
-                warning_scene_ids,
+                &self.app.resolver,
+                &*self.app.sys,
             ) {
                 Ok(input) => {
                     if let Err(error) = self.cursor_input.set_popup(Some(input)) {
@@ -1349,37 +1340,23 @@ impl LauncherWindowHost {
                     }
                 }
             }
-            MenuCommand::SaveCurrentLayout => {
-                if self.app.save_active_scene_layout() {
-                    let window_count = self
-                        .app
-                        .state_mgr
-                        .active_scene_id()
-                        .and_then(|id| {
-                            self.app
-                                .config
-                                .layouts
-                                .iter()
-                                .rfind(|l| l.scene_id == id)
-                                .map(|l| l.entries.len())
-                        })
-                        .unwrap_or(0);
-                    self.notify_tray(
-                        "Kiri - レイアウト保存",
-                        &format!(
-                            "現在シーンのレイアウトを保存しました（{} ウィンドウ）。",
-                            window_count
-                        ),
-                        false,
-                    );
-                } else {
-                    self.notify_tray(
-                        "Kiri - レイアウト保存",
-                        "アクティブなシーンがないか保存可能なウィンドウが見つかりませんでした。",
-                        true,
-                    );
-                }
-            }
+            MenuCommand::SaveCurrentLayout => match self.app.save_active_scene_layout() {
+                Ok(0) => self.notify_tray(
+                    "Kiri - レイアウト保存",
+                    "アクティブなシーンがないか保存可能なウィンドウが見つかりませんでした。",
+                    true,
+                ),
+                Ok(window_count) => self.notify_tray(
+                    "Kiri - レイアウト保存",
+                    &format!("現在シーンのレイアウトを保存しました（{window_count} ウィンドウ）。"),
+                    false,
+                ),
+                Err(error) => self.notify_tray(
+                    "Kiri - レイアウト保存",
+                    &format!("レイアウトを保存できませんでした。\n{error}"),
+                    true,
+                ),
+            },
             MenuCommand::RestoreSavedLayout => {
                 if self.app.state_mgr.active_scene_id().is_none() {
                     self.notify_tray(
@@ -1605,6 +1582,7 @@ impl LauncherWindowHost {
                                 &self.app.config.bindings,
                                 &self.app.resolver,
                                 &*self.app.sys,
+                                &WindowSnapshot::default(),
                             );
                         }
                     }
@@ -2482,7 +2460,6 @@ unsafe extern "system" fn bar_wndproc(
                                     work_area,
                                     dpi,
                                     bar.snapshot.app_icons.clone(),
-                                    bar.snapshot.warning_scene_ids.clone(),
                                 );
                             }
                         }
@@ -2610,7 +2587,6 @@ mod tests {
                 last_known_scene_id: None,
                 active_in_overflow: false,
                 warning_count: 0,
-                warning_scene_ids: Rc::default(),
             })
         };
         let initial = snapshot(40);
@@ -2655,7 +2631,6 @@ mod tests {
             last_known_scene_id: None,
             active_in_overflow: false,
             warning_count: 0,
-            warning_scene_ids: Rc::default(),
         });
         // Keep the native HWND offscreen while simulating two displays with different DPI.
         let mut monitors = FakeWindowSystem::new_dual_monitor().monitors;

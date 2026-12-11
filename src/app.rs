@@ -566,15 +566,16 @@ impl AppController {
         count
     }
 
-    /// Save the layout of the currently active scene (Section 5.2, FR-12).
-    pub fn save_active_scene_layout(&mut self) -> bool {
+    /// Save the active scene's layout and return the number of windows captured.
+    pub fn save_active_scene_layout(&mut self) -> Result<usize, String> {
         let Some(scene_id) = self.state_mgr.active_scene_id().map(|s| s.to_string()) else {
             log_warn("layout", "Cannot save layout when scene state is Unknown");
-            return false;
+            return Ok(0);
         };
 
         let variant_id = self.state_mgr.active_variant_id();
-        let mut any_saved = false;
+        let mut config = self.config.clone();
+        let mut saved_count = 0;
         for target_mon in self.scene_monitor_ids(&scene_id) {
             if let Some(snapshot) = capture_scene_layout(
                 &scene_id,
@@ -584,21 +585,22 @@ impl AppController {
                 &mut self.resolver,
                 &*self.sys,
             ) {
-                save_layout_into_config(&mut self.config, snapshot, variant_id);
-                any_saved = true;
+                saved_count += snapshot.entries.len();
+                save_layout_into_config(&mut config, snapshot, variant_id);
             }
         }
 
-        if any_saved {
-            let _ = self.config_mgr.save(&self.config);
-            log_info(
-                "layout",
-                &format!("Saved layout snapshot for scene '{}'", scene_id),
-            );
-            true
-        } else {
-            false
+        if saved_count == 0 {
+            return Ok(0);
         }
+
+        self.config_mgr.save(&config)?;
+        self.config.layouts = config.layouts;
+        log_info(
+            "layout",
+            &format!("Saved layout snapshot for scene '{scene_id}'"),
+        );
+        Ok(saved_count)
     }
 
     /// Restore the saved layout of the currently active scene (Section 5.2, FR-12).

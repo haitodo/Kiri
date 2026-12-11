@@ -9,7 +9,7 @@ use crate::config::Scene;
 use crate::launcher::app_icons::LauncherIcons;
 use crate::launcher::paint::{
     colors, draw_rounded_rect_border_gdiplus, draw_scene_icon_in_square, fill_rounded_gradient,
-    fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
+    fill_circle, fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
 };
 use crate::platform::monitors::dip_to_px;
 use std::sync::Once;
@@ -25,7 +25,7 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePen1, GdipCreatePen2, GdipCreateSolidFill,
     GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily,
     GdipDeleteGraphics, GdipDeletePen, GdipDeleteStringFormat, GdipDrawBeziers, GdipDrawEllipse,
-    GdipDrawString, GdipFillEllipse, GdipMeasureString, GdipSetInterpolationMode,
+    GdipDrawString, GdipMeasureString, GdipSetInterpolationMode,
     GdipSetPenLineCap197819, GdipSetSmoothingMode, GdipSetStringFormatAlign,
     GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
     GdipSetTextRenderingHint, GpBrush, GpFont, GpFontFamily, GpGraphics, GpLineGradient, GpPen,
@@ -460,10 +460,10 @@ impl VariantFanWindow {
             let dot_cy = y + ph / 2.0;
             match window_statuses.get(item.index) {
                 Some(WindowStatus::Open) => {
-                    fill_circle(graphics, dot_cx, dot_cy, dot_r, 0xFFE2E8F0);
+                    fill_circle(graphics, dot_cx, dot_cy, dot_r, 0xFF5CF29B);
                 }
                 Some(WindowStatus::Missing) => {
-                    draw_circle_outline(graphics, dot_cx, dot_cy, dot_r, 0xFFB1BDCF, 1.2 * scale);
+                    fill_circle(graphics, dot_cx, dot_cy, dot_r, 0xFF8490A3);
                 }
                 Some(WindowStatus::Unknown) | None => {}
             }
@@ -621,21 +621,6 @@ unsafe fn draw_circle_outline(
     }
 }
 
-unsafe fn fill_circle(graphics: *mut GpGraphics, cx: f32, cy: f32, radius: f32, argb: u32) {
-    let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-    if GdipCreateSolidFill(argb, &mut brush) == GpOk && !brush.is_null() {
-        let _ = GdipFillEllipse(
-            graphics,
-            brush as *mut GpBrush,
-            cx - radius,
-            cy - radius,
-            radius * 2.0,
-            radius * 2.0,
-        );
-        let _ = GdipDeleteBrush(brush as *mut GpBrush);
-    }
-}
-
 unsafe extern "system" fn fan_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -654,7 +639,9 @@ unsafe extern "system" fn fan_wndproc(
 mod tests {
     use super::*;
     use crate::config::{RectData, SceneVariant};
+    use crate::launcher::layered_frame::LayeredFrame;
     use crate::launcher::variant_fan::geometry::{FanAxis, FanLayout};
+    use windows::Win32::Graphics::Gdi::GetPixel;
 
     #[test]
     fn fan_window_measures_and_renders_offscreen_without_focus() {
@@ -691,16 +678,51 @@ mod tests {
             bottom: -19440,
         };
         let layout = FanLayout::compute(anchor, &widths, work, FanAxis::Vertical, 96);
+        let app_icons = LauncherIcons::default();
+        let statuses = [WindowStatus::Open, WindowStatus::Missing];
         win.render(
             &scene,
             &layout,
             Some(0),
             Some(0),
             96,
-            &LauncherIcons::default(),
-            &[WindowStatus::Open, WindowStatus::Missing],
+            &app_icons,
+            &statuses,
         );
         assert!(win.visible);
+
+        unsafe {
+            let frame =
+                LayeredFrame::new(layout.bounds.width(), layout.bounds.height(), 0).unwrap();
+            let mut graphics = std::ptr::null_mut();
+            assert_eq!(GdipCreateFromHDC(frame.dc, &mut graphics), GpOk);
+            let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            win.paint_scene_fan(
+                graphics,
+                &scene,
+                &layout,
+                Some(0),
+                Some(0),
+                96,
+                &app_icons,
+                &statuses,
+            );
+            let _ = GdipDeleteGraphics(graphics);
+
+            let mark_pixel = |index: usize| {
+                let item = layout
+                    .items
+                    .iter()
+                    .find(|item| item.index == index)
+                    .unwrap();
+                let x = item.rect.left - layout.bounds.left + PILL_DOT_CX_DIP;
+                let y = item.center_y - layout.bounds.top;
+                GetPixel(frame.dc, x, y)
+            };
+            assert_eq!(mark_pixel(0), COLORREF(0x009BF25C));
+            assert_eq!(mark_pixel(1), COLORREF(0x00A39084));
+        }
+
         win.hide();
         assert!(!win.visible);
     }

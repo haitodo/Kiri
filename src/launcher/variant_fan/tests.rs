@@ -1,4 +1,4 @@
-use super::{window_statuses, WindowStatus};
+use super::{window_statuses, WindowSnapshot, WindowStatus};
 use crate::config::{
     InstanceHint, RectData, Scene, SceneVariant, TitleRule, WindowBinding, WindowMatch,
 };
@@ -131,7 +131,7 @@ fn browser_window(title: &str) -> WindowInstance {
 }
 
 #[test]
-fn one_snapshot_checks_each_variants_representative_rule() {
+fn scene_tile_and_variant_menu_share_the_snapshot() {
     let scene = scene(&[
         ("mail", None),
         ("calendar", Some("calendar")),
@@ -159,8 +159,14 @@ fn one_snapshot_checks_each_variants_representative_rule() {
         ..MatchingWindowSystem::default()
     };
 
+    let snapshot = WindowSnapshot::default();
+    let resolver = BindingResolver::new();
     assert_eq!(
-        window_statuses(&scene, &bindings, &BindingResolver::new(), &sys),
+        WindowStatus::for_binding(Some(&bindings[0]), &resolver, &sys, &snapshot),
+        WindowStatus::Open,
+    );
+    assert_eq!(
+        window_statuses(&scene, &bindings, &resolver, &sys, &snapshot),
         [
             WindowStatus::Open,
             WindowStatus::Missing,
@@ -180,7 +186,13 @@ fn status_scan_is_skipped_without_a_representative() {
     let sys = MatchingWindowSystem::default();
 
     assert_eq!(
-        window_statuses(&scene, &bindings, &BindingResolver::new(), &sys),
+        window_statuses(
+            &scene,
+            &bindings,
+            &BindingResolver::new(),
+            &sys,
+            &WindowSnapshot::default(),
+        ),
         [WindowStatus::Unknown]
     );
     assert_eq!(sys.scans.get(), 0);
@@ -193,7 +205,13 @@ fn a_failed_snapshot_leaves_status_unknown() {
     let sys = MatchingWindowSystem::default();
 
     assert_eq!(
-        window_statuses(&scene, &bindings, &BindingResolver::new(), &sys),
+        window_statuses(
+            &scene,
+            &bindings,
+            &BindingResolver::new(),
+            &sys,
+            &WindowSnapshot::default(),
+        ),
         [WindowStatus::Unknown]
     );
     assert_eq!(sys.scans.get(), 1);
@@ -239,7 +257,7 @@ fn live_cached_and_persisted_identities_survive_title_changes() {
     };
 
     assert_eq!(
-        window_statuses(&scene, &bindings, &resolver, &sys),
+        window_statuses(&scene, &bindings, &resolver, &sys, &WindowSnapshot::default()),
         [
             WindowStatus::Open,
             WindowStatus::Open,
@@ -248,7 +266,7 @@ fn live_cached_and_persisted_identities_survive_title_changes() {
     );
     sys.windows = Some(vec![reused_handle]);
     assert_eq!(
-        window_statuses(&scene, &bindings, &resolver, &sys),
+        window_statuses(&scene, &bindings, &resolver, &sys, &WindowSnapshot::default()),
         [WindowStatus::Missing; 3]
     );
     assert_eq!(
@@ -301,12 +319,12 @@ fn drag_selection_reuses_the_snapshot_until_the_fan_reopens() {
         dpi: 96,
     };
 
-    assert!(!host.snapshot_window_status(&bindings, &resolver, &sys));
+    assert!(!host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
     host.session = Some(make_session());
     let layout = &host.session.as_ref().unwrap().layout;
     host.gesture
         .begin_press(layout.origin_x, layout.origin_y, 4, 4, 4);
-    assert!(!host.snapshot_window_status(&bindings, &resolver, &sys));
+    assert!(!host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
     assert_eq!(sys.scans.get(), 0);
 
     let layout = &host.session.as_ref().unwrap().layout;
@@ -316,7 +334,7 @@ fn drag_selection_reuses_the_snapshot_until_the_fan_reopens() {
             .on_move(mail.center_x, mail.center_y, Some(layout)),
         GestureEvent::OpenFan { selected: Some(0) },
     );
-    assert!(host.snapshot_window_status(&bindings, &resolver, &sys));
+    assert!(host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
     assert_eq!(
         host.session.as_ref().unwrap().window_statuses.as_deref(),
         Some([WindowStatus::Open, WindowStatus::Missing].as_slice()),
@@ -330,7 +348,7 @@ fn drag_selection_reuses_the_snapshot_until_the_fan_reopens() {
             .on_move(calendar.center_x, calendar.center_y, Some(layout)),
         GestureEvent::SelectionChanged { selected: Some(1) },
     );
-    assert!(!host.snapshot_window_status(&bindings, &resolver, &sys));
+    assert!(!host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
     assert_eq!(host.gesture.selected_index(), Some(1));
     assert_eq!(
         host.session.as_ref().unwrap().window_statuses.as_deref(),
@@ -341,7 +359,7 @@ fn drag_selection_reuses_the_snapshot_until_the_fan_reopens() {
     assert_eq!(host.cancel(), FanOutcome::Cancelled);
     host.session = Some(make_session());
     host.gesture.open_sticky(Some(1), 4);
-    assert!(host.snapshot_window_status(&bindings, &resolver, &sys));
+    assert!(host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
     assert_eq!(
         host.session.as_ref().unwrap().window_statuses.as_deref(),
         Some([WindowStatus::Missing, WindowStatus::Open].as_slice()),

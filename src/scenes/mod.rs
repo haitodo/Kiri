@@ -130,6 +130,95 @@ mod tests {
         cfg
     }
 
+    fn layout_test_windows() -> FakeWindowSystem {
+        let mut sys = FakeWindowSystem::new_dual_monitor();
+        sys.add_window(make_win(
+            20,
+            200,
+            r"C:\Apps\MT5\terminal64.exe",
+            "MetaQuotes::MetaTrader::5.00",
+            "MT5",
+            "MON-2-TARGET",
+        ));
+        sys.add_window(make_win(
+            30,
+            300,
+            r"C:\Apps\Shared\shared.exe",
+            "SharedClass",
+            "Shared",
+            "MON-1-PRIMARY",
+        ));
+        sys
+    }
+
+    fn layout_test_app(name: &str) -> (AppController, PathBuf) {
+        let folder = test_journal_path(name).with_extension("");
+        let config_mgr = ConfigManager::new(folder.join("config.json"));
+        let mut config = setup_standard_config();
+        config.target.monitor_policy = MonitorPolicy::AllMonitors;
+        config.target.monitor_id = None;
+        config_mgr.save(&config).unwrap();
+
+        let mut app = AppController::new(
+            config_mgr,
+            RecoveryManager::new(folder.join("journal.json")),
+            Box::new(layout_test_windows()),
+        );
+        app.state_mgr.set_active("trade", None);
+        (app, folder)
+    }
+
+    #[test]
+    fn layout_save_counts_captured_windows_and_preserves_empty_monitor_snapshots() {
+        let (mut app, folder) = layout_test_app("layout_save_empty_monitor");
+        assert_eq!(app.save_active_scene_layout().unwrap(), 2);
+
+        let left_layout = app
+            .config
+            .layouts
+            .iter()
+            .find(|layout| layout.monitor_id == "MON-1-PRIMARY")
+            .unwrap()
+            .clone();
+        let mut sys = layout_test_windows();
+        sys.windows.retain(|win| win.monitor_id == "MON-2-TARGET");
+        app.sys = Box::new(sys);
+        assert_eq!(app.save_active_scene_layout().unwrap(), 1);
+        assert!(app.config.layouts.contains(&left_layout));
+
+        let layouts = app.config.layouts.clone();
+        app.sys = Box::new(FakeWindowSystem::new_dual_monitor());
+        assert_eq!(app.save_active_scene_layout().unwrap(), 0);
+        assert_eq!(app.config.layouts, layouts);
+        assert_eq!(app.config_mgr.load().layouts, layouts);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn layout_save_failure_preserves_the_saved_layout_and_can_be_retried() {
+        let (mut app, folder) = layout_test_app("layout_save_write_failure");
+        assert_eq!(app.save_active_scene_layout().unwrap(), 2);
+        let layouts = app.config.layouts.clone();
+        let bytes = std::fs::read(app.config_mgr.config_path()).unwrap();
+
+        let mut sys = layout_test_windows();
+        let window = sys.windows.iter_mut().find(|win| win.hwnd == 20).unwrap();
+        window.normal_rect.left += 100;
+        app.sys = Box::new(sys);
+        let blocked_tmp = app.config_mgr.config_path().with_extension("json.tmp");
+        std::fs::create_dir(&blocked_tmp).unwrap();
+
+        assert!(app.save_active_scene_layout().is_err());
+        assert_eq!(app.config.layouts, layouts);
+        assert_eq!(std::fs::read(app.config_mgr.config_path()).unwrap(), bytes);
+
+        std::fs::remove_dir(blocked_tmp).unwrap();
+        assert_eq!(app.save_active_scene_layout().unwrap(), 2);
+        assert_ne!(app.config.layouts, layouts);
+        assert_eq!(app.config_mgr.load().layouts, app.config.layouts);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn switch_stops_before_window_changes_if_the_pending_journal_cannot_be_written() {
         let cfg = setup_standard_config();
@@ -329,14 +418,14 @@ mod tests {
         assert_eq!(codex.restored_hwnds.len(), 2);
         assert!(!app.sys.query_window(4).unwrap().is_iconic);
         assert!(app.state_mgr.is_already_active("code", Some("codex")));
-        assert!(app.save_active_scene_layout());
+        assert_eq!(app.save_active_scene_layout().unwrap(), 2);
         let antigravity =
             app.switch_to_scene("code", Some("antigravity"), SwitchSource::Unspecified);
         assert_eq!(antigravity.minimized_hwnds, [2]);
         assert_eq!(antigravity.restored_hwnds, [1]);
         assert!(!app.sys.query_window(3).unwrap().is_iconic);
         assert!(!app.sys.query_window(4).unwrap().is_iconic);
-        assert!(app.save_active_scene_layout());
+        assert_eq!(app.save_active_scene_layout().unwrap(), 2);
         assert_eq!(app.config.layouts.len(), 1);
         assert_eq!(app.config.layouts[0].monitor_id, left);
         assert_eq!(app.config.layouts[0].entries.len(), 3);

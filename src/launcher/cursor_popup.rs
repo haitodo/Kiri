@@ -3,16 +3,17 @@
 mod paint;
 
 use self::paint::{PopupFonts, PopupPalette};
-use super::app_icons::LauncherIcons;
+use super::app_icons::{representative_binding, LauncherIcons};
 use super::input::{point_in_rect, SceneWheel};
 use super::paint::{GdiThemeCache, GdiplusContext};
-use super::variant_fan::{FanAxis, FanOutcome, VariantFanHost, HOLD_OPEN_DELAY_MS};
+use super::variant_fan::{
+    FanAxis, FanOutcome, VariantFanHost, WindowSnapshot, WindowStatus, HOLD_OPEN_DELAY_MS,
+};
 use crate::config::{AppConfig, CursorPopupPosition, RectData, Scene, Shortcut, WindowBinding};
 use crate::platform::cursor_input::{PopupInput, WM_APP_CURSOR_POPUP_WHEEL, WM_APP_DISMISS_CURSOR_POPUP};
 use crate::platform::monitors::{clamp_and_snap_in_work_area, dip_to_px};
 use crate::platform::{MonitorInfoData, WindowSystem};
 use crate::scenes::bindings::BindingResolver;
-use std::collections::HashSet;
 use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::Once;
@@ -302,7 +303,8 @@ pub struct CursorPopup {
     app_icons: Rc<LauncherIcons>,
     shortcuts: Vec<Shortcut>,
     active_scene_id: Option<String>,
-    warning_scene_ids: Rc<HashSet<String>>,
+    window_snapshot: WindowSnapshot,
+    scene_window_statuses: Vec<WindowStatus>,
     dpi: u32,
     layout: PopupLayout,
     window_width: i32,
@@ -334,7 +336,7 @@ impl CursorPopup {
         sys: &dyn WindowSystem,
     ) {
         self.variant_fan
-            .populate_window_status(bindings, resolver, sys);
+            .populate_window_status(bindings, resolver, sys, &self.window_snapshot);
     }
 
     pub fn create(owner: HWND, gdiplus: GdiplusContext) -> windows::core::Result<Box<Self>> {
@@ -374,7 +376,8 @@ impl CursorPopup {
                 app_icons: Rc::new(LauncherIcons::default()),
                 shortcuts: Vec::new(),
                 active_scene_id: None,
-                warning_scene_ids: Rc::default(),
+                window_snapshot: WindowSnapshot::default(),
+                scene_window_statuses: Vec::new(),
                 dpi: 96,
                 layout: PopupLayout::new(96, 0, 0, false),
                 window_width: 0,
@@ -404,13 +407,24 @@ impl CursorPopup {
         monitor: &MonitorInfoData,
         config: &AppConfig,
         active_scene_id: Option<&str>,
-        warning_scene_ids: Rc<HashSet<String>>,
+        resolver: &BindingResolver,
+        sys: &dyn WindowSystem,
     ) -> windows::core::Result<PopupInput> {
         self.scenes = config.ordered_scenes().into_iter().cloned().collect();
         self.app_icons = Rc::new(LauncherIcons::from_config(config));
         self.shortcuts.clone_from(&config.shortcuts);
         self.active_scene_id = active_scene_id.map(str::to_owned);
-        self.warning_scene_ids = warning_scene_ids;
+        self.window_snapshot.take();
+        self.scene_window_statuses.clear();
+        self.scene_window_statuses.extend(self.scenes.iter().map(|scene| {
+            let variant_id = scene.preferred_variant().map(|variant| variant.id.as_str());
+            WindowStatus::for_binding(
+                representative_binding(scene, variant_id, &config.bindings),
+                resolver,
+                sys,
+                &self.window_snapshot,
+            )
+        }));
         self.work_area = monitor.work_area;
         self.palette = PopupPalette::system();
         if self.dpi != monitor.dpi {
@@ -490,6 +504,8 @@ impl CursorPopup {
         }
         self.pending_action = None;
         self.keyboard_focus = None;
+        self.window_snapshot.take();
+        self.scene_window_statuses.clear();
         if self.visible {
             self.visible = false;
             unsafe {
@@ -685,15 +701,6 @@ impl CursorPopup {
         }
 
         self.scene_wheel.steps(delta)
-    }
-
-    pub(super) fn update_warning_scenes(&mut self, warning_scene_ids: Rc<HashSet<String>>) {
-        if self.visible && self.warning_scene_ids != warning_scene_ids {
-            self.warning_scene_ids = warning_scene_ids;
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-        }
     }
 
     pub fn update_active_scene(&mut self, active_scene_id: Option<&str>) {
@@ -1185,6 +1192,7 @@ mod tests {
             )
             .unwrap();
             let mut config = AppConfig::default_initial();
+            config.bindings[0].enabled = true;
             config.scenes[1].variants = ["Antigravity", "Codex"]
                 .into_iter()
                 .map(|name| crate::config::SceneVariant {
@@ -1194,6 +1202,13 @@ mod tests {
                     desktop_monitor_ids: Vec::new(),
                 })
                 .collect();
+            config.scenes[1].last_variant_id = Some("Codex".into());
+            let mut codex_binding = config.bindings[0].clone();
+            codex_binding.id = "codex".into();
+            codex_binding.match_rule.exe_path = r"C:\Apps\Codex.exe".into();
+            codex_binding.scene_ids.clear();
+            codex_binding.add_to_scene("code", Some("Codex"));
+            config.bindings.push(codex_binding);
             config.shortcuts = (0..14)
                 .map(|i| Shortcut {
                     name: format!("Site {i}"),
@@ -1207,8 +1222,20 @@ mod tests {
                 y: work_area.bottom - 40,
             };
             let bounds = popup
-                .show(cursor, &monitor, &config, Some("code"), Rc::default())
+                .show(
+                    cursor,
+                    &monitor,
+                    &config,
+                    Some("code"),
+                    &BindingResolver::new(),
+                    &crate::platform::fake::FakeWindowSystem::new_dual_monitor(),
+                )
                 .unwrap();
+            assert_eq!(
+                popup.scene_window_statuses,
+                [WindowStatus::Missing, WindowStatus::Missing, WindowStatus::Unknown],
+            );
+            assert!(popup.window_snapshot.get().is_some());
             let mut actual = RECT::default();
             GetWindowRect(popup.hwnd, &mut actual).unwrap();
             assert_eq!(actual, win_rect(bounds.rect));
@@ -1311,6 +1338,7 @@ mod tests {
             assert!(popup.visible);
             assert_ne!(GetForegroundWindow(), popup.hwnd);
             popup.hide();
+            assert!(popup.window_snapshot.get().is_none());
             assert!(!IsWindowVisible(popup.hwnd).as_bool());
             drop(popup);
             DestroyWindow(owner).unwrap();
