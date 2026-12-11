@@ -411,10 +411,15 @@ impl CursorPopup {
         sys: &dyn WindowSystem,
     ) -> windows::core::Result<PopupInput> {
         self.scenes = config.ordered_scenes().into_iter().cloned().collect();
-        self.app_icons = Rc::new(LauncherIcons::from_config(config));
+        self.window_snapshot.take();
+        self.app_icons = Rc::new(LauncherIcons::from_live_config(
+            config,
+            resolver,
+            sys,
+            Some(&self.window_snapshot),
+        ));
         self.shortcuts.clone_from(&config.shortcuts);
         self.active_scene_id = active_scene_id.map(str::to_owned);
-        self.window_snapshot.take();
         self.scene_window_statuses.clear();
         self.scene_window_statuses.extend(self.scenes.iter().map(|scene| {
             let variant_id = scene.preferred_variant().map(|variant| variant.id.as_str());

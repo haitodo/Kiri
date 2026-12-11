@@ -97,18 +97,25 @@ pub fn executable_matches(a: &str, b: &str) -> bool {
         return true;
     }
 
-    let Some((a_before_version, a_after_version)) = split_windowsapps_version(a) else {
+    let Some(a) = windowsapps_executable(a) else {
         return false;
     };
-    let Some((b_before_version, b_after_version)) = split_windowsapps_version(b) else {
+    let Some(b) = windowsapps_executable(b) else {
         return false;
     };
-    exe_paths_equal(a_before_version, b_before_version)
-        && exe_paths_equal(a_after_version, b_after_version)
+    exe_paths_equal(a.before_version, b.before_version)
+        && exe_paths_equal(a.after_version, b.after_version)
 }
 
-/// Return the parts of an absolute WindowsApps executable path on either side of its package version.
-fn split_windowsapps_version(path: &str) -> Option<(&str, &str)> {
+pub(crate) struct WindowsAppsExecutable<'a> {
+    pub(crate) package_full_name: &'a str,
+    pub(crate) relative_exe: &'a str,
+    before_version: &'a str,
+    after_version: &'a str,
+}
+
+/// Parse an absolute WindowsApps executable path with a valid versioned package name.
+pub(crate) fn windowsapps_executable(path: &str) -> Option<WindowsAppsExecutable<'_>> {
     const SEPARATORS: [char; 2] = ['\\', '/'];
 
     let path = path.trim();
@@ -157,10 +164,12 @@ fn split_windowsapps_version(path: &str) -> Option<(&str, &str)> {
     }
 
     let version_start = root_len + name.len() + 1;
-    Some((
-        &path[..version_start],
-        &path[version_start + version.len()..],
-    ))
+    Some(WindowsAppsExecutable {
+        package_full_name: package,
+        relative_exe: exe,
+        before_version: &path[..version_start],
+        after_version: &path[version_start + version.len()..],
+    })
 }
 
 fn valid_windows_path_component(component: &str) -> bool {

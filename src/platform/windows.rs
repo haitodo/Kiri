@@ -121,8 +121,11 @@ impl WindowSystem for Win32WindowSystem {
         self.enumerate_candidate_windows(monitors).0
     }
 
-    fn enumerate_windows_for_matching(&self) -> Option<Vec<WindowInstance>> {
-        let (windows, complete) = self.enumerate_candidate_windows(&[]);
+    fn enumerate_windows_for_matching_with_monitors(
+        &self,
+        monitors: &[MonitorInfoData],
+    ) -> Option<Vec<WindowInstance>> {
+        let (windows, complete) = self.enumerate_candidate_windows(monitors);
         complete.then_some(windows)
     }
 
@@ -708,15 +711,34 @@ unsafe fn inspect_hwnd(
 }
 
 #[cfg(windows)]
+pub(crate) unsafe fn process_start_time(
+    process: windows::Win32::Foundation::HANDLE,
+) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation = FILETIME::default();
+    GetProcessTimes(
+        process,
+        &mut creation,
+        &mut FILETIME::default(),
+        &mut FILETIME::default(),
+        &mut FILETIME::default(),
+    )
+    .ok()?;
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+#[cfg(windows)]
 unsafe fn query_process_identity(pid: u32) -> (String, u64, bool) {
     use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, GetLastError};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     let h_proc = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -742,16 +764,7 @@ unsafe fn query_process_identity(pid: u32) -> (String, u64, bool) {
         String::new()
     };
 
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    let start_time = if GetProcessTimes(h_proc, &mut creation, &mut exit, &mut kernel, &mut user).is_ok()
-    {
-        ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64)
-    } else {
-        0
-    };
+    let start_time = process_start_time(h_proc).unwrap_or(0);
 
     let mut is_elevated = false;
     let mut h_token = Default::default();

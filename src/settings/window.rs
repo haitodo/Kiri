@@ -680,7 +680,7 @@ impl SettingsWindow {
                 let app_icon = uri.strip_prefix(LOCAL_APP_ICON).and_then(|path| {
                     let index = path.split('?').next()?.parse().ok()?;
                     let window = Self::get(icon_owner)?;
-                    let icon = window.editor.try_borrow().ok()?.as_ref()?.representative_icon(index)?;
+                    let icon = window.editor.try_borrow().ok()?.as_ref()?.binding_icon(index)?;
                     // Match the 17 CSS-pixel artwork at this window's DPI.
                     let size = (17 * GetDpiForWindow(window.hwnd).max(96)).div_ceil(96);
                     window.app_icons.try_borrow_mut().ok()?.png_stream(&icon, size as i32)

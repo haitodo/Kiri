@@ -106,6 +106,23 @@
                 <button id="create-variant" type="button" class="secondary sm" data-edit data-icon="plus">構成を追加</button>
               </div>
               <div class="stack" id="variant-panel">
+                <div class="surface-card stack" id="scene-icon-settings" data-search-block="scene-icon">
+                  <div class="row wrap">
+                    <div class="inline">
+                      <span class="icon-box neutral" id="scene-icon-preview" aria-hidden="true"></span>
+                      <div class="identity">
+                        <h3>シーンアイコン</h3>
+                        <small id="scene-icon-context" hidden></small>
+                      </div>
+                    </div>
+                    <button id="scene-common-icon" class="ghost sm" type="button" data-focus="scene-common-icon" hidden>共通アイコンを設定…</button>
+                  </div>
+                  <label class="field">
+                    <span class="field-label">アイコンに使うウィンドウ</span>
+                    <span class="select-wrap"><select id="scene-icon-window" data-focus="scene-icon-window" aria-describedby="scene-icon-status"></select><span class="select-chevron" data-icon="down" aria-hidden="true"></span></span>
+                    <small id="scene-icon-status" aria-live="polite" hidden></small>
+                  </label>
+                </div>
                 <div class="row wrap">
                   <h3 id="scene-windows"></h3>
                   <div class="actions">

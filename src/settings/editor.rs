@@ -6,9 +6,10 @@ use crate::config::{
     MAX_BAR_TRANSPARENCY_PERCENT,
 };
 use crate::diagnostics::executable_name;
-use crate::launcher::app_icons::{representative_binding, AppIconSource};
+use crate::launcher::app_icons::{representative_binding, resolve_icon_window, AppIconSource};
 use crate::launcher::paint::{is_builtin_icon, BUILTIN_ICONS};
 use crate::platform::WindowInstance;
+use crate::scenes::bindings::BindingResolver;
 use crate::scenes::switch::{format_switch_warnings, preview_scene_switch};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -51,9 +52,13 @@ pub(super) enum Command {
         id: String,
         name: String,
         icon: String,
-        representative_binding_id: Option<String>,
         pinned: bool,
         order: usize,
+    },
+    SetSceneIcon {
+        scene: String,
+        variant: Option<String>,
+        binding_id: Option<String>,
     },
     DeleteScene {
         id: String,
@@ -75,7 +80,6 @@ pub(super) enum Command {
         scene: String,
         variant: String,
         name: String,
-        representative_binding_id: Option<String>,
     },
     DeleteVariant {
         scene: String,
@@ -393,13 +397,11 @@ impl Editor {
                 id,
                 name,
                 icon,
-                representative_binding_id,
                 pinned,
                 order,
             } => {
                 let config = &mut self.vm.config_draft;
                 let name = scene_name(config, Some(&id), name)?;
-                validate_representative(config, &id, None, representative_binding_id.as_deref())?;
                 let index = config
                     .ordered_scenes()
                     .iter()
@@ -421,7 +423,6 @@ impl Editor {
                 }
                 scene.name = name;
                 scene.icon = icon;
-                scene.representative_binding_id = representative_binding_id;
                 scene.pinned = pinned;
                 if order != index {
                     normalize_scene_order(config);
@@ -430,6 +431,25 @@ impl Editor {
                     for (idx, scene) in config.scenes.iter_mut().enumerate() {
                         scene.order = idx as i32 + 1;
                     }
+                }
+            }
+            SetSceneIcon {
+                scene,
+                variant,
+                binding_id,
+            } => {
+                let config = &mut self.vm.config_draft;
+                validate_representative(config, &scene, variant.as_deref(), binding_id.as_deref())?;
+                let scene = require_scene_mut(config, &scene)?;
+                if let Some(id) = variant {
+                    let variant = scene
+                        .variants
+                        .iter_mut()
+                        .find(|variant| variant.id == id)
+                        .ok_or("構成が見つかりません。")?;
+                    variant.representative_binding_id = binding_id;
+                } else {
+                    scene.representative_binding_id = binding_id;
                 }
             }
             DeleteScene { id } => {
@@ -509,15 +529,8 @@ impl Editor {
                 scene,
                 variant,
                 name,
-                representative_binding_id,
             } => {
                 let config = &mut self.vm.config_draft;
-                validate_representative(
-                    config,
-                    &scene,
-                    Some(&variant),
-                    representative_binding_id.as_deref(),
-                )?;
                 let item = require_scene_mut(config, &scene)?;
                 let name = variant_name(item, Some(&variant), name)?;
                 let variant = item
@@ -526,7 +539,6 @@ impl Editor {
                     .find(|v| v.id == variant)
                     .ok_or("構成が見つかりません。")?;
                 variant.name = name;
-                variant.representative_binding_id = representative_binding_id;
             }
             DeleteVariant { scene, variant } => self.delete_variant(&scene, &variant)?,
             AddWindows {
@@ -1081,10 +1093,12 @@ impl Editor {
             let live = row.live_hwnd.and_then(|hwnd| live_by_hwnd.get(&hwnd).copied());
             let monitor = live.map(|win| win.monitor_id.as_str())
                 .or(binding.match_rule.monitor_id.as_deref());
+            let last_monitor = binding.instance_hint.as_ref()
+                .and_then(|hint| hint.last_monitor_id.as_deref());
             json!({
                 "id": binding.id, "app": live.map_or_else(|| binding_label(binding), app_label),
                 "title": if row.is_running { row.window_title.as_str() } else { "" },
-                "monitor_label": monitor.map(|id| self.monitor_label(id)),
+                "monitor_label": monitor.or(last_monitor).map(|id| self.monitor_label(id)),
                 "monitor_id": monitor, "scenes": row.bound_scene_ids,
                 "common_scenes": binding.scene_ids, "variants": binding.scene_variants,
                 "always": binding.always_visible, "enabled": binding.enabled,
@@ -1094,12 +1108,24 @@ impl Editor {
                 "rule": binding.match_rule.title_rule, "monitor": binding.match_rule.monitor_id,
             })
         }).collect();
-        let scenes: Vec<_> = config.ordered_scenes().iter().enumerate().map(|(index, scene)| {
+        let binding_indices: HashMap<_, _> = config
+            .bindings
+            .iter()
+            .enumerate()
+            .map(|(index, binding)| (binding.id.as_str(), index))
+            .collect();
+        let scenes: Vec<_> = config.ordered_scenes().into_iter().map(|scene| {
             let (layouts, _) = self.vm.scene_layout_summary(&scene.id);
-            let preferred = scene.preferred_variant().map(|v| v.id.as_str());
-            let artwork = representative_binding(scene, preferred, &config.bindings).map(|_| index);
+            let artwork = |variant| {
+                representative_binding(scene, variant, &config.bindings).map(|binding| {
+                    json!({ "binding_id": binding.id, "index": binding_indices[binding.id.as_str()] })
+                })
+            };
+            let variant_icons: BTreeMap<_, _> = scene.variants.iter()
+                .map(|variant| (variant.id.as_str(), artwork(Some(variant.id.as_str()))))
+                .collect();
             json!({ "id": scene.id, "name": scene.name, "icon": scene.icon,
-                "app_icon_index": artwork,
+                "app_icon_previews": { "common": artwork(None), "variants": variant_icons },
                 "representative_binding_id": scene.representative_binding_id,
                 "pinned": scene.pinned, "layouts": layouts,
                 "desktop_monitor_ids": scene.desktop_monitor_ids,
@@ -1119,13 +1145,26 @@ impl Editor {
         })
     }
 
-    pub(super) fn representative_icon(&self, index: usize) -> Option<AppIconSource> {
-        let config = &self.vm.config_draft;
-        let ordered = config.ordered_scenes();
-        let scene = *ordered.get(index)?;
-        let preferred = scene.preferred_variant().map(|v| v.id.as_str());
-        representative_binding(scene, preferred, &config.bindings)
-            .and_then(AppIconSource::from_binding)
+    pub(super) fn binding_icon(&self, index: usize) -> Option<AppIconSource> {
+        let binding = self.vm.config_draft.bindings.get(index)?;
+        if !binding.enabled {
+            return None;
+        }
+        AppIconSource::for_display(binding, || {
+            let windows = self
+                .vm
+                .candidate_windows
+                .iter()
+                .map(|row| row.instance.clone())
+                .collect::<Vec<_>>();
+            let monitor_ids = self
+                .vm
+                .monitors
+                .iter()
+                .map(|monitor| monitor.monitor_id.clone())
+                .collect::<Vec<_>>();
+            resolve_icon_window(binding, &mut BindingResolver::new(), &windows, &monitor_ids)
+        })
     }
 }
 
@@ -1180,25 +1219,16 @@ fn validate_representative(
     variant: Option<&str>,
     binding_id: Option<&str>,
 ) -> Result<(), String> {
-    let selected = require_selection(config, scene, variant)?;
-    let existing = if let Some(id) = variant {
-        selected
-            .variants
-            .iter()
-            .find(|v| v.id == id)
-            .and_then(|v| v.representative_binding_id.as_deref())
-    } else {
-        selected.representative_binding_id.as_deref()
-    };
+    require_selection(config, scene, variant)?;
     if binding_id.is_some_and(|id| {
         !config.bindings.iter().any(|binding| {
             binding.id == id
-                && (binding.enabled || existing == binding_id)
+                && binding.enabled
                 && binding.belongs_to_selection(scene, variant)
                 && AppIconSource::from_binding(binding).is_some()
         })
     }) {
-        return Err("このシーンまたは構成に登録した有効なアプリを選んでください。".into());
+        return Err("このシーンまたは構成に登録した有効なウィンドウを選んでください。".into());
     }
     Ok(())
 }
@@ -1566,7 +1596,6 @@ mod tests {
                     scene: scene.clone(),
                     variant: codex.clone(),
                     name: "Codex CLI".into(),
-                    representative_binding_id: None,
                 },
                 &app,
             )
@@ -1633,16 +1662,13 @@ mod tests {
         app.config.bindings[0].id = "editor".into();
         app.config.bindings[0].enabled = true;
         let mut editor = Editor::new(&app);
-        let select = |scene: &str, order| Command::EditScene {
-            id: scene.into(),
-            name: app.config.scene(scene).unwrap().name.clone(),
-            icon: "chart".into(),
-            representative_binding_id: Some("editor".into()),
-            pinned: true,
-            order,
+        let select = |scene: &str| Command::SetSceneIcon {
+            scene: scene.into(),
+            variant: None,
+            binding_id: Some("editor".into()),
         };
-        assert!(editor.edit(select("code", 1), &app).is_err());
-        editor.edit(select("trade", 0), &app).unwrap();
+        assert!(editor.edit(select("code"), &app).is_err());
+        editor.edit(select("trade"), &app).unwrap();
         let extra = editor
             .edit(
                 Command::CreateVariant {
@@ -1662,7 +1688,6 @@ mod tests {
                     scene: "trade".into(),
                     variant: original.id,
                     name: "Work session".into(),
-                    representative_binding_id: Some("editor".into()),
                 },
                 &app,
             )
@@ -1682,6 +1707,94 @@ mod tests {
         assert!(trade.variants.is_empty());
         assert_eq!(trade.representative_binding_id.as_deref(), Some("editor"));
         assert!(representative_binding(trade, None, &saved.bindings).is_none());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn scene_icon_draft_and_saved_choices_follow_the_selected_scope() {
+        let (mut app, folder) = sample_app("scene-icon-selection");
+        let make_binding = |id: &str, exe: &str, title: &str| {
+            let mut binding = app.config.bindings[0].clone();
+            binding.id = id.into();
+            binding.enabled = true;
+            binding.scene_ids.clear();
+            binding.match_rule.exe_path = exe.into();
+            binding.match_rule.title_rule = TitleRule::contains(title);
+            binding
+        };
+        let editor_exe = r"C:\Apps\Editor.exe";
+        let terminal_exe = r"C:\Apps\Terminal.exe";
+        let mut first = make_binding("first", editor_exe, "仕事");
+        let mut second = make_binding("second", editor_exe, "調査");
+        let mut third = make_binding("third", terminal_exe, "会議");
+        let mut review = make_binding("review", terminal_exe, "レビュー");
+        for binding in [&mut first, &mut second] {
+            binding.add_to_scene("trade", None);
+            binding.add_to_scene("code", None);
+        }
+        third.add_to_scene("trade", None);
+        review.add_to_scene("code", Some("review"));
+        app.config.bindings = vec![first, second, third, review];
+        let code = require_scene_mut(&mut app.config, "code").unwrap();
+        code.variants = ["work", "review"]
+            .into_iter()
+            .map(|id| SceneVariant {
+                id: id.into(),
+                name: id.into(),
+                representative_binding_id: None,
+                desktop_monitor_ids: Vec::new(),
+            })
+            .collect();
+        code.last_variant_id = Some("work".into());
+
+        let mut editor = Editor::new(&app);
+        let set = |scene: &str, variant: Option<&str>, binding: Option<&str>| {
+            serde_json::from_value(json!({
+                "action": "set_scene_icon", "scene": scene, "variant": variant, "binding_id": binding,
+            }))
+            .unwrap()
+        };
+        let previews = |editor: &Editor, scene: &str| {
+            editor.state()["scenes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == scene)
+                .unwrap()["app_icon_previews"]
+                .clone()
+        };
+        assert_eq!(previews(&editor, "trade")["common"]["binding_id"], "first");
+        editor.edit(set("trade", None, Some("third")), &app).unwrap();
+        assert!(editor.dirty());
+        assert!(app.config.scene("trade").unwrap().representative_binding_id.is_none());
+        let preview = previews(&editor, "trade");
+        assert_eq!(preview["common"]["binding_id"], "third");
+        let index = preview["common"]["index"].as_u64().unwrap() as usize;
+        assert_eq!(editor.binding_icon(index), Some(AppIconSource::Executable(terminal_exe.into())));
+
+        assert!(editor.edit(set("code", None, Some("review")), &app).is_err());
+        assert!(editor.edit(set("code", Some("work"), Some("review")), &app).is_err());
+        editor.edit(set("code", None, Some("second")), &app).unwrap();
+        editor.edit(set("code", Some("review"), Some("review")), &app).unwrap();
+        let preview = previews(&editor, "code");
+        assert_eq!(preview["common"]["binding_id"], "second");
+        assert_eq!(preview["variants"]["work"]["binding_id"], "second");
+        assert_eq!(preview["variants"]["review"]["binding_id"], "review");
+
+        editor.save(&mut app, false).unwrap();
+        app.config = app.config_mgr.load();
+        let mut reopened = Editor::new(&app);
+        assert_eq!(previews(&reopened, "trade")["common"]["binding_id"], "third");
+        assert_eq!(previews(&reopened, "code")["variants"]["review"]["binding_id"], "review");
+
+        reopened.edit(set("code", Some("review"), None), &app).unwrap();
+        assert_eq!(previews(&reopened, "code")["variants"]["review"]["binding_id"], "second");
+        reopened.edit(set("trade", None, None), &app).unwrap();
+        assert_eq!(previews(&reopened, "trade")["common"]["binding_id"], "first");
+        reopened.save(&mut app, false).unwrap();
+        let saved = app.config_mgr.load();
+        assert!(saved.scene("trade").unwrap().representative_binding_id.is_none());
+        assert!(saved.scene("code").unwrap().variants[1].representative_binding_id.is_none());
         fs::remove_dir_all(folder).unwrap();
     }
 

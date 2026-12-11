@@ -47,9 +47,10 @@ const iconPaths = {
 };
 
 const searchIndex = [
-  { page: 'scenes', pageLabel: 'シーン', block: 'scenes-select', title: 'シーンの作成・選択', keywords: 'シーン 作成 追加 名前 アイコン 作業 切替' },
+  { page: 'scenes', pageLabel: 'シーン', block: 'scenes-select', title: 'シーンの作成・選択', keywords: 'シーン 作成 追加 名前 作業 切替' },
   { page: 'scenes', pageLabel: 'シーン', block: 'scene-target', title: 'シーンごとに切り替える画面', keywords: 'シーン 画面 モニター ディスプレイ 対象 切替' },
   { page: 'scenes', pageLabel: 'シーン', block: 'scene-variants', title: 'ウィンドウ構成と登録アプリ', keywords: '構成 バリアント ウィンドウ デスクトップ 追加 共通 切替の影響 プレビュー' },
+  { page: 'scenes', pageLabel: 'シーン', block: 'scene-icon', title: 'シーンアイコンを選ぶ', keywords: 'アイコン 代表アプリ ウィンドウ 自動 共通' },
   { page: 'scenes', pageLabel: 'シーン', block: 'all-bindings', details: 'binding-details', title: '登録済みウィンドウを管理', keywords: '登録済み ウィンドウ 管理 共有 再起動 ルール 候補 常時表示' },
   { page: 'launcher', pageLabel: 'ランチャー', block: 'launcher-triggers', title: '固定バー・Ctrl の 2 回押し', keywords: '固定バー ctrl 二度押し 2回 呼び出し カーソル トレイ' },
   { page: 'launcher', pageLabel: 'ランチャー', block: 'launcher-monitors', title: '固定バーを表示する画面', keywords: '固定バー 画面 モニター マルチバー 複数 表示モード' },
@@ -130,13 +131,21 @@ function setOptions(node, items, value) {
 function badge(name, variant = '') {
   return el('span', 'icon-box' + (variant ? ' ' + variant : ''), icon(name));
 }
-function sceneArtwork(scene) {
+function sceneIconPreview(scene, variantId) {
+  return variantId ? scene.app_icon_previews.variants[variantId] : scene.app_icon_previews.common;
+}
+function sceneArtwork(scene, variantId = scene.preferred_variant, onFallback) {
   const fallback = () => icon(scene.icon);
-  if (scene.app_icon_index == null) return fallback();
+  const index = sceneIconPreview(scene, variantId)?.index;
+  if (index == null) return fallback();
   const image = el('img', 'scene-artwork');
   image.alt = '';
-  image.addEventListener('error', () => image.replaceWith(fallback()), { once: true });
-  image.src = '/app-icon/' + scene.app_icon_index + '?' + sequence;
+  image.addEventListener('error', () => {
+    if (!image.isConnected) return;
+    image.replaceWith(fallback());
+    onFallback?.();
+  }, { once: true });
+  image.src = '/app-icon/' + index + '?' + sequence;
   return image;
 }
 function appIcon(name) {
@@ -391,6 +400,98 @@ function renderVariants(scene, bindings) {
   byId('scene-windows').textContent = variant ? variant.name + 'で使うウィンドウ' : 'ウィンドウ';
   const rows = variant ? bindings.filter((binding) => binding.variants[scene.id]?.includes(variant.id)) : bindings;
   renderBindingList(byId('scene-bindings'), rows, scene, variant, desktops);
+  renderSceneIcon(scene, variant, bindings);
+}
+
+function sceneIconChoices(scene, variant, bindings) {
+  const current = (variant || scene).representative_binding_id || '';
+  const members = bindings.filter((binding) => binding.common_scenes.includes(scene.id)
+    || (variant && binding.variants[scene.id]?.includes(variant.id)));
+  const available = members.filter((binding) => binding.enabled && binding.can_represent);
+  const names = available.map((binding) => [binding.app,
+    binding.title || binding.rule.value, binding.monitor_label].filter(Boolean).join(' · '));
+  const counts = new Map();
+  for (const name of names) counts.set(name, (counts.get(name) || 0) + 1);
+  const ordinals = new Map();
+  const labels = new Map(available.map((binding, index) => {
+    const name = names[index];
+    if (counts.get(name) === 1) return [binding.id, name];
+    const number = (ordinals.get(name) || 0) + 1;
+    ordinals.set(name, number);
+    return [binding.id, name + '（登録 ' + number + '）'];
+  }));
+  const inherited = !!variant && labels.has(scene.representative_binding_id);
+  const missing = current !== '' && !labels.has(current);
+  const options = [['', inherited ? '共通の指定を使う' : '自動で選ぶ'], ...labels];
+  if (missing) options.push([current, '以前の指定（利用できません）']);
+  return { current, labels, options, missing, inherited };
+}
+
+function fillSceneIconPicker(picker, choices) {
+  setOptions(picker, choices.options, choices.current);
+  if (choices.missing) picker.selectedOptions[0].disabled = true;
+  picker.disabled = state.read_only || choices.options.length === 1;
+}
+
+function renderSceneIcon(scene, variant, bindings) {
+  const choices = sceneIconChoices(scene, variant, bindings);
+  const common = byId('scene-common-icon');
+  common.hidden = !variant;
+  if (variant) {
+    common.disabled = state.read_only || sceneIconChoices(scene, null, bindings).options.length === 1;
+  }
+  const context = byId('scene-icon-context');
+  context.textContent = variant ? '構成「' + variant.name + '」' : '';
+  context.hidden = !variant;
+  fillSceneIconPicker(byId('scene-icon-window'), choices);
+  const variantId = variant?.id ?? null;
+  const artwork = sceneIconPreview(scene, variantId);
+  const preview = byId('scene-icon-preview');
+  const builtInFallback = state.icons.some(([id]) => id === scene.icon);
+  const status = byId('scene-icon-status');
+  let note = '';
+  if (!choices.labels.size) note = 'アイコンに使える登録ウィンドウがありません。';
+  else if ((!choices.current || choices.missing) && artwork) {
+    const label = choices.labels.get(artwork.binding_id);
+    if (label) note = (choices.inherited ? '共通の指定 · ' : '自動選択 · ') + label;
+  }
+  status.textContent = note;
+  status.hidden = !note;
+  preview.hidden = !artwork && !builtInFallback;
+  preview.replaceChildren(sceneArtwork(scene, variantId, () => {
+    preview.hidden = !builtInFallback;
+    status.textContent = 'ランチャーには代替アイコンが表示されます。';
+    status.hidden = false;
+  }));
+}
+
+async function changeSceneIcon(event) {
+  const scene = selected();
+  const picker = event.currentTarget;
+  if (!scene || pending || picker.disabled) return;
+  const variant = selectedVariant(scene);
+  const previous = (variant || scene).representative_binding_id || '';
+  try {
+    await request('set_scene_icon', { scene: scene.id, variant: variant?.id, binding_id: picker.value || null });
+    showMessage();
+    redraw();
+  } catch (error) {
+    picker.value = previous;
+    showMessage(error.message);
+  }
+}
+
+function openCommonSceneIcon() {
+  const scene = selected();
+  if (!scene || state.read_only || pending) return;
+  const picker = el('select');
+  const choices = sceneIconChoices(scene, null, state.bindings);
+  fillSceneIconPicker(picker, choices);
+  openDialog('共通のシーンアイコン', 'アイコンを個別に指定していない構成に適用します。',
+    field('アイコンに使うウィンドウ', picker), '編集に反映', () => {
+      if (picker.value === choices.current) return dismiss();
+      return applyDialog('set_scene_icon', { scene: scene.id, binding_id: picker.value || null });
+    }, { focus: picker });
 }
 
 function selectVariant(scene, variant) {
@@ -746,23 +847,11 @@ function openCreate() {
     }), { focus: name });
 }
 
-function representativePicker(scene, variant) {
-  const current = variant ? variant.representative_binding_id : scene.representative_binding_id;
-  const apps = state.bindings.filter((binding) => binding.can_represent && (binding.enabled || binding.id === current)
-    && (binding.common_scenes.includes(scene.id) || binding.variants[scene.id]?.includes(variant?.id)));
-  const shared = variant && apps.find((binding) => binding.enabled && binding.id === scene.representative_binding_id);
-  const automatic = shared ? '共通の指定を使う（' + shared.app + '）' : '自動で選ぶ';
-  return select([['', automatic], ...apps.map((binding) => [
-    binding.id, [binding.app, binding.title, binding.monitor_label, binding.enabled ? '' : '無効'].filter(Boolean).join(' · '),
-  ])], apps.some(({ id }) => id === current) ? current : '');
-}
-
 function openSceneDetails() {
   const scene = selected();
   if (!scene || pending) return;
   const name = input(scene.name);
   name.required = true;
-  const representative = representativePicker(scene);
   const options = state.icons.map(([id, name]) => [id, name]);
   options.push(['custom', 'ファイルから選ぶ']);
   const builtIn = state.icons.some(([id]) => id === scene.icon);
@@ -786,15 +875,12 @@ function openSceneDetails() {
   const remove = el('div', 'actions', button('シーンを削除', () => confirm('「' + scene.name + '」を削除しますか？',
     'このシーンの切替キーと保存した配置も削除されます。ほかのシーンに共有したウィンドウは残ります。', 'シーンを削除',
     () => applyDialog('delete_scene', { id: scene.id })), { css: 'danger sm', edit: true }));
-  for (const ctrl of [name, representative, presets, pinned, order]) ctrl.disabled = state.read_only;
-  const representativeLabel = scene.variants.length ? '共通の代表アプリ' : '代表アプリ';
-  openDialog('シーンの詳細設定', '', [field('シーン名', name), field(representativeLabel, representative,
-    scene.variants.length ? '各構成で代表アプリを個別に指定できます。' : '自動では登録順をもとに選びます。'),
-    field('代替アイコン', presets, '代表アプリのアイコンを取得できない場合に表示します。'),
+  for (const ctrl of [name, presets, pinned, order]) ctrl.disabled = state.read_only;
+  openDialog('シーンの詳細設定', '', [field('シーン名', name),
+    field('代替アイコン', presets, '登録ウィンドウのアイコンを取得できない場合に表示します。'),
     imageField, pin, field('表示の順番', order), layouts, remove],
     '編集に反映', state.read_only ? undefined : () => applyDialog('edit_scene', {
       id: scene.id, name: name.value, icon: presets.value === 'custom' ? path.value : presets.value,
-      representative_binding_id: representative.value || null,
       pinned: pinned.checked, order: Number(order.value),
     }), { focus: state.read_only ? undefined : name });
 }
@@ -803,7 +889,6 @@ function openVariantEditor(edit) {
   const scene = selected();
   if (!scene || state.read_only || pending) return;
   const variant = edit ? selectedVariant(scene) : null;
-  const representative = variant ? representativePicker(scene, variant) : null;
   const original = !scene.variants.length ? input('標準') : null;
   const name = input(variant?.name || '');
   name.required = true;
@@ -821,11 +906,9 @@ function openVariantEditor(edit) {
     original ? '登録済みのウィンドウは元の構成に引き継ぎます。' : '', [
       ...(original ? [field('元の構成名', original)] : []),
       field(original ? '新しい構成名' : '構成名', name),
-      ...(representative ? [field('代表アプリ', representative, '自動ではこの構成に登録したアプリを優先します。')] : []),
       ...(remove ? [remove] : []),
     ], variant ? '編集に反映' : '追加', () => variant
-      ? applyDialog('edit_variant', { scene: scene.id, variant: variant.id, name: name.value,
-        representative_binding_id: representative.value || null })
+      ? applyDialog('edit_variant', { scene: scene.id, variant: variant.id, name: name.value })
       : applyDialog('create_variant', { scene: scene.id, original_name: original?.value, name: name.value }, ({ variant }) => {
         editedVariants.set(scene.id, variant);
         queueMicrotask(() => byId('add-windows').focus({ preventScroll: true }));
@@ -1270,6 +1353,8 @@ byId('add-windows').addEventListener('click', () => openWindowPicker());
 byId('add-common-windows').addEventListener('click', () => openWindowPicker(true));
 byId('create-variant').addEventListener('click', () => openVariantEditor(false));
 byId('edit-variant').addEventListener('click', () => openVariantEditor(true));
+byId('scene-icon-window').addEventListener('change', changeSceneIcon);
+byId('scene-common-icon').addEventListener('click', openCommonSceneIcon);
 byId('variant-tabs').addEventListener('keydown', (event) => {
   const scene = selected();
   if (!scene || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;

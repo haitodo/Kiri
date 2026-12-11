@@ -3,10 +3,28 @@
 
 use crate::config::{Scene, WindowBinding};
 
+#[cfg(windows)]
+#[path = "app_icons/packaged.rs"]
+mod packaged;
+
+#[cfg(all(test, windows))]
+#[path = "app_icons_tests.rs"]
+mod regression_tests;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum AppIconSource {
     Executable(String),
-    Packaged { aumid: String, exe: Option<String> },
+    Packaged {
+        aumid: String,
+        exe: Option<String>,
+    },
+    #[cfg(windows)]
+    Window {
+        hwnd: u64,
+        pid: u32,
+        process_start_time: u64,
+        exe: String,
+    },
 }
 
 impl AppIconSource {
@@ -54,12 +72,37 @@ pub(crate) fn representative_binding<'a>(
 }
 
 #[cfg(windows)]
+fn lion_fx_launcher(exe: &str) -> Option<std::path::PathBuf> {
+    let exe = std::path::Path::new(exe);
+    let executable = exe.file_name()?.to_str()?;
+    let bin = exe.parent()?;
+    let runtime = bin.parent()?;
+    let app = runtime.parent()?;
+    (exe.is_absolute()
+        && ["javaw.exe", "java.exe"]
+            .iter()
+            .any(|name| executable.eq_ignore_ascii_case(name))
+        && bin.file_name()?.to_str()?.eq_ignore_ascii_case("bin")
+        && runtime.file_name()?.to_str()?.eq_ignore_ascii_case("jre")
+        && app.file_name()?.to_str()?.eq_ignore_ascii_case("LIONFX_C2"))
+    .then(|| app.join("runrich.exe"))
+}
+
+#[cfg(windows)]
 mod native {
-    use super::{representative_binding, AppIconSource};
-    use crate::config::{AppConfig, Scene};
-    use std::{collections::HashMap, ptr::null_mut};
+    use super::{lion_fx_launcher, packaged, representative_binding, AppIconSource};
+    use crate::config::{AppConfig, Scene, WindowBinding};
+    use crate::launcher::variant_fan::WindowSnapshot;
+    use crate::platform::windows::process_start_time;
+    use crate::platform::{WindowInstance, WindowSystem};
+    use crate::scenes::bindings::{
+        matches_window_rule, windowsapps_executable, BindingResolution, BindingResolver,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::ptr::null_mut;
+    use std::time::{Duration, Instant};
     use windows::core::{GUID, HSTRING};
-    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RPC_E_CHANGED_MODE, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
@@ -72,25 +115,145 @@ mod native {
     use windows::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, IStream, COINIT_APARTMENTTHREADED, STREAM_SEEK_SET,
     };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SHCreateItemFromParsingName, SHCreateMemStream, SHDefExtractIconW,
         SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CopyIcon, DestroyIcon, GetClassNameW, GetForegroundWindow, GetIconInfo,
+        GetWindowThreadProcessId, SendMessageTimeoutW, HICON, ICONINFO, ICON_BIG, ICON_SMALL,
+        ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WM_GETICON,
+    };
 
-    #[derive(Default)]
+    impl AppIconSource {
+        pub(crate) fn for_display(
+            binding: &WindowBinding,
+            resolve: impl FnOnce() -> Option<WindowInstance>,
+        ) -> Option<Self> {
+            let source = Self::from_binding(binding)?;
+            let Self::Executable(exe) = &source else {
+                return Some(source);
+            };
+            let window = lion_fx_launcher(exe)
+                .and_then(|_| resolve())
+                .filter(|window| {
+                    matches_window_rule(&binding.match_rule, window)
+                        && window.process_start_time != 0
+                });
+            Some(match window {
+                Some(window) => Self::Window {
+                    hwnd: window.hwnd,
+                    pid: window.pid,
+                    process_start_time: window.process_start_time,
+                    exe: exe.clone(),
+                },
+                None => source,
+            })
+        }
+    }
+
+    pub(crate) fn resolve_icon_window(
+        binding: &WindowBinding,
+        resolver: &mut BindingResolver,
+        windows: &[WindowInstance],
+        monitor_ids: &[String],
+    ) -> Option<WindowInstance> {
+        match resolver.resolve_binding_multi_monitor(binding, windows, monitor_ids, &HashSet::new())
+        {
+            BindingResolution::Resolved(window) => Some(window),
+            _ => None,
+        }
+    }
+
+    #[derive(Default, PartialEq, Eq)]
     pub(crate) struct LauncherIcons {
         scenes: HashMap<String, AppIconSource>,
         variants: HashMap<String, HashMap<String, AppIconSource>>,
     }
 
     impl LauncherIcons {
+        #[cfg(test)]
         pub(crate) fn from_config(config: &AppConfig) -> Self {
+            Self::build(config, AppIconSource::from_binding)
+        }
+
+        pub(crate) fn from_live_config(
+            config: &AppConfig,
+            resolver: &BindingResolver,
+            sys: &dyn WindowSystem,
+            status_snapshot: Option<&WindowSnapshot>,
+        ) -> Self {
+            let mut state = None;
+            let mut resolved = HashMap::new();
+            let icons = Self::build(config, |binding| {
+                resolved
+                    .entry(binding.id.as_str())
+                    .or_insert_with(|| {
+                        AppIconSource::for_display(binding, || {
+                            let (resolver, windows, monitor_ids) = state.get_or_insert_with(|| {
+                                let monitors = sys.monitors();
+                                let windows =
+                                    sys.enumerate_windows_for_matching_with_monitors(&monitors);
+                                let monitor_ids = monitors
+                                    .into_iter()
+                                    .map(|m| m.monitor_id)
+                                    .collect::<Vec<_>>();
+                                (resolver.clone(), windows, monitor_ids)
+                            });
+                            resolve_icon_window(binding, resolver, windows.as_deref()?, monitor_ids)
+                        })
+                    })
+                    .clone()
+            });
+            if let (Some(snapshot), Some((_, windows, _))) = (status_snapshot, state) {
+                let _ = snapshot.set(windows);
+            }
+            icons
+        }
+
+        fn sources(&self) -> impl Iterator<Item = &AppIconSource> {
+            self.scenes
+                .values()
+                .chain(self.variants.values().flat_map(HashMap::values))
+        }
+
+        pub(crate) fn tracks_live_apps(&self) -> bool {
+            self.sources().any(|source| match source {
+                AppIconSource::Window { .. } => true,
+                AppIconSource::Executable(exe) => lion_fx_launcher(exe).is_some(),
+                AppIconSource::Packaged { .. } => false,
+            })
+        }
+
+        pub(crate) fn live_sources_may_have_changed(&self) -> bool {
+            if !self.tracks_live_apps() {
+                return false;
+            }
+            unsafe {
+                // Avoid a full window snapshot for unrelated foreground and minimize events.
+                let mut class = [0; 16];
+                let len = GetClassNameW(GetForegroundWindow(), &mut class).max(0) as usize;
+                class[..len]
+                    .iter()
+                    .copied()
+                    .eq("SunAwtFrame".encode_utf16())
+                    || self.sources().any(|source| {
+                        matches!(source, AppIconSource::Window { hwnd, pid, process_start_time, .. }
+                            if !window_identity_is_current(*hwnd, *pid, *process_start_time))
+                    })
+            }
+        }
+
+        fn build<'a>(
+            config: &'a AppConfig,
+            mut source_for: impl FnMut(&'a WindowBinding) -> Option<AppIconSource>,
+        ) -> Self {
             let mut icons = Self::default();
             for scene in &config.scenes {
-                let source = |variant_id| {
+                let mut source = |variant_id| {
                     representative_binding(scene, variant_id, &config.bindings)
-                        .and_then(AppIconSource::from_binding)
+                        .and_then(&mut source_for)
                 };
                 if let Some(icon) = source(None) {
                     icons.scenes.insert(scene.id.clone(), icon);
@@ -130,7 +293,12 @@ mod native {
     /// Owns the GDI+ bitmaps while the caller's GDI+ context is alive.
     #[derive(Default)]
     pub(crate) struct AppIconCache {
-        images: HashMap<(AppIconSource, i32), Option<AppImage>>,
+        images: HashMap<(AppIconSource, i32), CachedIcon>,
+    }
+
+    struct CachedIcon {
+        image: Option<AppImage>,
+        retry_after: Option<Instant>,
     }
 
     impl AppIconCache {
@@ -180,14 +348,61 @@ mod native {
         unsafe fn image(&mut self, source: &AppIconSource, size: i32) -> Option<&AppImage> {
             // Reuse larger sources across nearby display sizes and let the renderer downsample.
             let source_size = (size.clamp(1, 128) as u32 * 2).next_power_of_two().max(48) as i32;
-            let key = (source.clone(), source_size);
+            let mut source = source.clone();
+            if let AppIconSource::Window {
+                hwnd,
+                pid,
+                process_start_time,
+                exe,
+            } = &source
+            {
+                if !window_identity_is_current(*hwnd, *pid, *process_start_time) {
+                    source = AppIconSource::Executable(exe.clone());
+                }
+            }
+            let key = (source, source_size);
             if self.images.len() >= 128 && !self.images.contains_key(&key) {
                 self.images.clear();
             }
-            self.images
-                .entry(key)
-                .or_insert_with(|| load_bitmap(source, source_size))
-                .as_ref()
+            let load = |source: &AppIconSource| {
+                let live_image = if let AppIconSource::Window {
+                    hwnd,
+                    pid,
+                    process_start_time,
+                    ..
+                } = source
+                {
+                    window_image(*hwnd, *pid, *process_start_time)
+                } else {
+                    None
+                };
+                let retry_live =
+                    live_image.is_none() && matches!(source, AppIconSource::Window { .. });
+                let image = live_image.or_else(|| load_bitmap(source, source_size));
+                CachedIcon {
+                    retry_after: (retry_live || image.is_none())
+                        .then(|| Instant::now() + Duration::from_secs(15)),
+                    image,
+                }
+            };
+            let cached = match self.images.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if entry
+                        .get()
+                        .retry_after
+                        .is_some_and(|at| Instant::now() >= at)
+                    {
+                        let next = load(&entry.key().0);
+                        entry.insert(next);
+                    }
+                    entry.into_mut()
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let cached = load(&entry.key().0);
+                    entry.insert(cached)
+                }
+            };
+            cached.image.as_ref()
         }
     }
 
@@ -207,25 +422,91 @@ mod native {
 
     unsafe fn load_bitmap(source: &AppIconSource, size: i32) -> Option<AppImage> {
         match source {
-            AppIconSource::Executable(exe) => executable_image(exe, size),
-            AppIconSource::Packaged { aumid, exe } => packaged_image(aumid, size)
-                .or_else(|| executable_image(exe.as_deref()?, size)),
+            AppIconSource::Executable(exe) | AppIconSource::Window { exe, .. } => {
+                executable_image(exe, size)
+            }
+            AppIconSource::Packaged { aumid, exe } => {
+                packaged_image(aumid, size).or_else(|| executable_image(exe.as_deref()?, size))
+            }
         }
+    }
+
+    unsafe fn window_identity_is_current(hwnd: u64, pid: u32, start_time: u64) -> bool {
+        let hwnd = HWND(hwnd as usize as *mut _);
+        let mut actual_pid = 0;
+        let thread = GetWindowThreadProcessId(hwnd, Some(&mut actual_pid));
+        if start_time == 0 || thread == 0 || actual_pid != pid {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let valid = process_start_time(process) == Some(start_time);
+        let _ = CloseHandle(process);
+        valid
+            && GetWindowThreadProcessId(hwnd, Some(&mut actual_pid)) == thread
+            && actual_pid == pid
+    }
+
+    unsafe fn window_image(hwnd: u64, pid: u32, start_time: u64) -> Option<AppImage> {
+        for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+            let mut result = 0;
+            if SendMessageTimeoutW(
+                HWND(hwnd as usize as *mut _),
+                WM_GETICON,
+                WPARAM(kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                40,
+                Some(&mut result),
+            )
+            .0 == 0
+            {
+                return None;
+            }
+            if result == 0 {
+                continue;
+            }
+            if !window_identity_is_current(hwnd, pid, start_time) {
+                return None;
+            }
+            let icon = CopyIcon(HICON(result as *mut _)).ok()?;
+            let image = copy_icon(icon);
+            let _ = DestroyIcon(icon);
+            return image;
+        }
+        None
     }
 
     unsafe fn executable_image(exe: &str, size: i32) -> Option<AppImage> {
         if !std::path::Path::new(exe).is_absolute() || exe.contains('\0') {
             return None;
         }
+        let package_image = windowsapps_executable(exe).and_then(|package| {
+            let _apartment = ShellApartment::init()?;
+            let installed = packaged::installed_app(exe, package)?;
+            installed
+                .aumid
+                .as_deref()
+                .and_then(|aumid| shell_image(aumid, size))
+                .or_else(|| extract_executable_image(&HSTRING::from(installed.exe), size))
+        });
+        if package_image.is_some() {
+            return package_image;
+        }
+        // LION FX C2 runs its windows in a bundled JRE. Its installed launcher bears the app icon.
+        if let Some(launcher) = lion_fx_launcher(exe).filter(|path| path.is_file()) {
+            let image = extract_executable_image(&HSTRING::from(launcher.as_os_str()), size);
+            if image.is_some() {
+                return image;
+            }
+        }
+        extract_executable_image(&HSTRING::from(exe), size)
+    }
+
+    unsafe fn extract_executable_image(exe: &HSTRING, size: i32) -> Option<AppImage> {
         let mut icon = HICON::default();
-        let _ = SHDefExtractIconW(
-            &HSTRING::from(exe),
-            0,
-            0,
-            Some(&mut icon),
-            None,
-            size as u32,
-        );
+        let _ = SHDefExtractIconW(exe, 0, 0, Some(&mut icon), None, size as u32);
         if icon.0.is_null() {
             return None;
         }
@@ -256,17 +537,31 @@ mod native {
     }
 
     unsafe fn packaged_image(aumid: &str, size: i32) -> Option<AppImage> {
-        if aumid.contains(['\\', '/', ':', '\0']) {
-            return None;
+        let _apartment = ShellApartment::init()?;
+        shell_image(aumid, size)
+    }
+
+    struct ShellApartment(bool);
+
+    impl ShellApartment {
+        unsafe fn init() -> Option<Self> {
+            let result = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            (result.is_ok() || result == RPC_E_CHANGED_MODE).then_some(Self(result.is_ok()))
         }
-        struct ShellApartment;
-        impl Drop for ShellApartment {
-            fn drop(&mut self) {
+    }
+
+    impl Drop for ShellApartment {
+        fn drop(&mut self) {
+            if self.0 {
                 unsafe { CoUninitialize() };
             }
         }
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
-        let _apartment = ShellApartment;
+    }
+
+    unsafe fn shell_image(aumid: &str, size: i32) -> Option<AppImage> {
+        if aumid.contains(['\\', '/', ':', '\0']) {
+            return None;
+        }
         let path = HSTRING::from(format!(r"shell:AppsFolder\{aumid}"));
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&path, None).ok()?;
         let bitmap = factory
@@ -405,7 +700,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::{AppIconCache, LauncherIcons};
+pub(crate) use native::{resolve_icon_window, AppIconCache, LauncherIcons};
 
 #[cfg(all(test, windows))]
 mod tests {

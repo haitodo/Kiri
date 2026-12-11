@@ -220,7 +220,15 @@ pub trait WindowSystem {
 
     /// Take a current-desktop snapshot for rule matching, without attributing windows to monitors.
     fn enumerate_windows_for_matching(&self) -> Option<Vec<WindowInstance>> {
-        Some(self.enumerate_windows_with_monitors(&[]))
+        self.enumerate_windows_for_matching_with_monitors(&[])
+    }
+
+    /// Take a complete candidate snapshot with monitor attribution when provided.
+    fn enumerate_windows_for_matching_with_monitors(
+        &self,
+        monitors: &[MonitorInfoData],
+    ) -> Option<Vec<WindowInstance>> {
+        Some(self.enumerate_windows_with_monitors(monitors))
     }
 
     /// Query the live state of a specific HWND (even if it became invisible after minimizing to system tray).

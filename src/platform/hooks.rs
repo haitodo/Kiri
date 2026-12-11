@@ -166,7 +166,7 @@ pub fn take_foreground_change_pending() -> bool {
 }
 
 /// Separate lightweight hook strictly for `EVENT_SYSTEM_FOREGROUND` (`0x0003..=0x0003`).
-/// Installed only while always-on-top bar mode is active so disabled states incur zero callback overhead.
+/// Used by visible bars for topmost maintenance and refreshing live representative icons.
 pub struct ForegroundHookGuard {
     #[cfg(windows)]
     hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,

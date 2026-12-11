@@ -117,7 +117,12 @@ impl BarSnapshot {
         let (visible_scenes, overflow_scenes) = app.config.split_visible_and_overflow();
         let active_scene = app.state_mgr.active_scene_id();
         Self {
-            app_icons: Rc::new(LauncherIcons::from_config(&app.config)),
+            app_icons: Rc::new(LauncherIcons::from_live_config(
+                &app.config,
+                &app.resolver,
+                &*app.sys,
+                None,
+            )),
             launcher_cfg: app.config.launcher.clone(),
             active_in_overflow: overflow_scenes
                 .iter()
@@ -923,6 +928,21 @@ impl LauncherWindowHost {
         }
     }
 
+    fn refresh_live_bar_icons(&mut self) {
+        let Some(bar) = self.bars.first() else {
+            return;
+        };
+        if !bar.snapshot.app_icons.live_sources_may_have_changed() {
+            return;
+        }
+        let snapshot = Rc::new(BarSnapshot::from_app(&self.app));
+        if snapshot.app_icons != bar.snapshot.app_icons {
+            for bar in &mut self.bars {
+                bar.apply_snapshot(snapshot.clone());
+            }
+        }
+    }
+
     fn hide_other_bar_popups(&mut self, except_bar_hwnd: Option<usize>) {
         for bar in &mut self.bars {
             if Some(bar.hwnd.0 as usize) != except_bar_hwnd {
@@ -1057,9 +1077,10 @@ impl LauncherWindowHost {
     }
 
     fn sync_foreground_hook(&mut self) {
-        let should_hook = self.app.config.launcher.always_on_top
-            && self.app.config.launcher.show_bar
-            && !self.bars.is_empty();
+        let should_hook = self.app.config.launcher.show_bar
+            && self.bars.first().is_some_and(|bar| {
+                self.app.config.launcher.always_on_top || bar.snapshot.app_icons.tracks_live_apps()
+            });
         if should_hook {
             if self.foreground_hook.is_none() {
                 self.foreground_hook = ForegroundHookGuard::install(self.hwnd);
@@ -1641,11 +1662,13 @@ unsafe extern "system" fn host_wndproc(
 
             WM_APP_WINEVENT => {
                 host.app.process_queued_win_events();
+                host.refresh_live_bar_icons();
                 LRESULT(0)
             }
 
             WM_APP_FOREGROUND_CHANGED => {
                 if take_foreground_change_pending() {
+                    host.refresh_live_bar_icons();
                     for bar in &host.bars {
                         bar.schedule_topmost_check();
                     }
