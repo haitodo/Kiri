@@ -19,6 +19,14 @@ pub(super) struct LayeredFrame {
 
 impl LayeredFrame {
     pub(super) unsafe fn new(width: i32, height: i32, background: u32) -> Option<Self> {
+        let frame = Self::allocate(width, height)?;
+        for index in 0..width as usize * height as usize {
+            frame.pixels.add(index).write(background | 0xff00_0000);
+        }
+        Some(frame)
+    }
+
+    pub(super) unsafe fn allocate(width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -50,17 +58,19 @@ impl LayeredFrame {
             let _ = DeleteDC(dc);
             return None;
         }
-        let pixels = bits.cast::<u32>();
-        for index in 0..width as usize * height as usize {
-            pixels.add(index).write(background | 0xff00_0000);
-        }
         Some(Self {
             dc,
             bitmap,
             previous,
-            pixels,
+            pixels: bits.cast(),
             size: SIZE { cx: width, cy: height },
         })
+    }
+
+    pub(super) unsafe fn clear_transparent(&mut self) {
+        // Finish batched drawing before reusing the same DIB from the CPU.
+        let _ = GdiFlush();
+        self.pixels.write_bytes(0, self.size.cx as usize * self.size.cy as usize);
     }
 
     pub(super) unsafe fn present(
@@ -72,6 +82,15 @@ impl LayeredFrame {
         // GDI writes RGB scanlines and does not populate their alpha channel.
         let _ = GdiFlush();
         self.apply_rounding(radius);
+        self.present_at(hwnd, None, opacity)
+    }
+
+    pub(super) unsafe fn present_at(
+        &self,
+        hwnd: HWND,
+        destination: Option<&POINT>,
+        opacity: u8,
+    ) -> windows::core::Result<()> {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -81,7 +100,7 @@ impl LayeredFrame {
         UpdateLayeredWindow(
             hwnd,
             None,
-            None,
+            destination.map(std::ptr::from_ref),
             Some(&self.size),
             Some(self.dc),
             Some(&POINT::default()),

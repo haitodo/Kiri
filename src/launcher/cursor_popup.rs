@@ -4,10 +4,11 @@ mod paint;
 
 use self::paint::{PopupFonts, PopupPalette};
 use super::app_icons::{representative_binding, LauncherIcons};
-use super::input::{point_in_rect, SceneWheel};
+use super::input::{mouse_screen_point, point_in_rect, SceneWheel};
 use super::paint::{GdiThemeCache, GdiplusContext};
 use super::variant_fan::{
-    FanAxis, FanOutcome, VariantFanHost, WindowSnapshot, WindowStatus, HOLD_OPEN_DELAY_MS,
+    FanAxis, FanLoader, FanOutcome, VariantFanHost, WindowSnapshot, WindowStatus,
+    HOLD_OPEN_DELAY_MS, WM_APP_FAN_READY,
 };
 use crate::config::{AppConfig, CursorPopupPosition, RectData, Scene, Shortcut, WindowBinding};
 use crate::platform::cursor_input::{PopupInput, WM_APP_CURSOR_POPUP_WHEEL, WM_APP_DISMISS_CURSOR_POPUP};
@@ -16,7 +17,7 @@ use crate::platform::{MonitorInfoData, WindowSystem};
 use crate::scenes::bindings::BindingResolver;
 use std::mem::size_of;
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -303,7 +304,7 @@ pub struct CursorPopup {
     app_icons: Rc<LauncherIcons>,
     shortcuts: Vec<Shortcut>,
     active_scene_id: Option<String>,
-    window_snapshot: WindowSnapshot,
+    window_snapshot: Arc<WindowSnapshot>,
     scene_window_statuses: Vec<WindowStatus>,
     dpi: u32,
     layout: PopupLayout,
@@ -329,14 +330,14 @@ impl CursorPopup {
         self.variant_fan.is_active()
     }
 
-    pub(super) fn populate_fan_window_status(
+    pub(super) fn request_fan_details(
         &mut self,
+        loader: &mut FanLoader,
         bindings: &[WindowBinding],
         resolver: &BindingResolver,
-        sys: &dyn WindowSystem,
     ) {
         self.variant_fan
-            .populate_window_status(bindings, resolver, sys, &self.window_snapshot);
+            .request_details(loader, self.hwnd, bindings, resolver, Some(&self.window_snapshot));
     }
 
     pub fn create(owner: HWND, gdiplus: GdiplusContext) -> windows::core::Result<Box<Self>> {
@@ -376,7 +377,7 @@ impl CursorPopup {
                 app_icons: Rc::new(LauncherIcons::default()),
                 shortcuts: Vec::new(),
                 active_scene_id: None,
-                window_snapshot: WindowSnapshot::default(),
+                window_snapshot: Arc::default(),
                 scene_window_statuses: Vec::new(),
                 dpi: 96,
                 layout: PopupLayout::new(96, 0, 0, false),
@@ -410,8 +411,11 @@ impl CursorPopup {
         resolver: &BindingResolver,
         sys: &dyn WindowSystem,
     ) -> windows::core::Result<PopupInput> {
+        if self.variant_fan.is_active() {
+            self.hide();
+        }
         self.scenes = config.ordered_scenes().into_iter().cloned().collect();
-        self.window_snapshot.take();
+        self.window_snapshot = Arc::default();
         self.app_icons = Rc::new(LauncherIcons::from_live_config(
             config,
             resolver,
@@ -426,7 +430,7 @@ impl CursorPopup {
             WindowStatus::for_binding(
                 representative_binding(scene, variant_id, &config.bindings),
                 resolver,
-                sys,
+                || sys.enumerate_windows_for_matching(),
                 &self.window_snapshot,
             )
         }));
@@ -509,7 +513,7 @@ impl CursorPopup {
         }
         self.pending_action = None;
         self.keyboard_focus = None;
-        self.window_snapshot.take();
+        self.window_snapshot = Arc::default();
         self.scene_window_statuses.clear();
         if self.visible {
             self.visible = false;
@@ -683,7 +687,7 @@ impl CursorPopup {
     }
 
     pub fn wheel_steps(&mut self, delta: i16, mut point: POINT) -> i32 {
-        if !self.visible || self.pending_action.is_some() {
+        if !self.visible || self.pending_action.is_some() || self.variant_fan.is_active() {
             return 0;
         }
 
@@ -813,7 +817,7 @@ unsafe extern "system" fn window_proc(
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return result;
             }
-            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN
+            WM_APP_FAN_READY | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN
             | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_TIMER | WM_MOUSEWHEEL | WM_VSCROLL
             | WM_PAINT | WM_SETTINGCHANGE => {}
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -832,12 +836,14 @@ unsafe extern "system" fn window_proc(
                     }
                 }
             }
+            WM_APP_FAN_READY => {
+                popup.variant_fan.render_current();
+                return LRESULT(0);
+            }
             WM_MOUSEMOVE => {
                 if popup.variant_fan.is_active() {
-                    let mut pt = POINT::default();
-                    if GetCursorPos(&mut pt).is_ok()
-                        && matches!(popup.variant_fan.on_move(pt.x, pt.y), FanOutcome::Opened)
-                    {
+                    let pt = mouse_screen_point(hwnd, lparam);
+                    if matches!(popup.variant_fan.on_move(pt.x, pt.y), FanOutcome::Opened) {
                         let _ = KillTimer(Some(hwnd), TIMER_CURSOR_FAN_HOLD);
                         popup.notify_fan_state(true);
                     }
@@ -871,10 +877,8 @@ unsafe extern "system" fn window_proc(
             }
             WM_LBUTTONDOWN => {
                 if popup.variant_fan.is_sticky() {
-                    let mut pt = POINT::default();
-                    if GetCursorPos(&mut pt).is_ok()
-                        && matches!(popup.variant_fan.on_down(pt.x, pt.y), FanOutcome::Cancelled)
-                    {
+                    let pt = mouse_screen_point(hwnd, lparam);
+                    if matches!(popup.variant_fan.on_down(pt.x, pt.y), FanOutcome::Cancelled) {
                         let _ = ReleaseCapture();
                         popup.notify_fan_state(false);
                         popup.pressed = None;
@@ -900,19 +904,17 @@ unsafe extern "system" fn window_proc(
                 if let Some(Hit::Scene(index)) = hit {
                     if popup.scenes[index].variants.len() > 1 {
                         if let Some(anchor) = popup.scene_screen_rect(index) {
-                            let mut pt = POINT::default();
-                            if GetCursorPos(&mut pt).is_ok()
-                                && popup.variant_fan.begin_press(
-                                    &popup.scenes[index],
-                                    anchor,
-                                    popup.work_area,
-                                    FanAxis::Vertical,
-                                    popup.dpi,
-                                    pt.x,
-                                    pt.y,
-                                    popup.app_icons.clone(),
-                                )
-                            {
+                            let pt = mouse_screen_point(hwnd, lparam);
+                            if popup.variant_fan.begin_press(
+                                &popup.scenes[index],
+                                anchor,
+                                popup.work_area,
+                                FanAxis::Vertical,
+                                popup.dpi,
+                                pt.x,
+                                pt.y,
+                                popup.app_icons.clone(),
+                            ) {
                                 let _ = SetCapture(hwnd);
                                 let _ = SetTimer(
                                     Some(hwnd),
@@ -939,8 +941,7 @@ unsafe extern "system" fn window_proc(
             WM_LBUTTONUP => {
                 if popup.variant_fan.is_active() {
                     let _ = KillTimer(Some(hwnd), TIMER_CURSOR_FAN_HOLD);
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
+                    let pt = mouse_screen_point(hwnd, lparam);
                     match popup.variant_fan.on_up(pt.x, pt.y) {
                         FanOutcome::EnteredSticky => {
                             popup.notify_fan_state(true);
@@ -1293,6 +1294,23 @@ mod tests {
             popup.keyboard_focus = Some(Hit::Scene(1));
             assert_eq!(popup.handle_key(b' ' as u16), CursorKeyOutcome::Redrawn);
             assert!(popup.is_fan_active());
+            assert_eq!(popup.wheel_steps(-120, cursor), 0);
+            let mut loader = FanLoader::default();
+            popup.request_fan_details(&mut loader, &config.bindings, &BindingResolver::new());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !PeekMessageW(
+                &mut message,
+                Some(popup.hwnd),
+                WM_APP_FAN_READY,
+                WM_APP_FAN_READY,
+                PM_REMOVE,
+            )
+            .as_bool()
+            {
+                assert!(std::time::Instant::now() < deadline, "missing fan completion");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let _ = DispatchMessageW(&message);
             assert_ne!(GetForegroundWindow(), popup.hwnd);
             assert_eq!(popup.handle_key(b'2' as u16), CursorKeyOutcome::Execute);
             assert!(!popup.is_fan_active());

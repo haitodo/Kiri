@@ -159,6 +159,7 @@ impl Drop for PopupFonts {
 
 impl CursorPopup {
     pub(super) unsafe fn paint(&mut self) -> bool {
+        self.icon_cache.app_icons.cache_only = self.variant_fan.is_active();
         let Some(layer) = LayeredFrame::new(self.window_width, self.height, self.palette.surface)
         else {
             return false;

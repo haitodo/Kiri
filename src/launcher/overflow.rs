@@ -10,7 +10,7 @@
 
 use crate::config::{RectData, Scene, WindowBinding};
 use crate::launcher::app_icons::LauncherIcons;
-use crate::launcher::input::SceneWheel;
+use crate::launcher::input::{mouse_screen_point, SceneWheel};
 #[cfg(windows)]
 use crate::launcher::layered_frame::LayeredFrame;
 use crate::launcher::paint::{
@@ -19,10 +19,9 @@ use crate::launcher::paint::{
     fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
 };
 use crate::launcher::variant_fan::{
-    FanAxis, FanOutcome, VariantFanHost, WindowSnapshot, HOLD_OPEN_DELAY_MS,
+    FanAxis, FanLoader, FanOutcome, VariantFanHost, HOLD_OPEN_DELAY_MS, WM_APP_FAN_READY,
 };
 use crate::platform::monitors::dip_to_px;
-use crate::platform::WindowSystem;
 use crate::scenes::bindings::BindingResolver;
 use std::rc::Rc;
 
@@ -230,18 +229,13 @@ impl OverflowPopup {
         self.visible
     }
 
-    pub(super) fn populate_fan_window_status(
+    pub(super) fn request_fan_details(
         &mut self,
+        loader: &mut FanLoader,
         bindings: &[WindowBinding],
         resolver: &BindingResolver,
-        sys: &dyn WindowSystem,
     ) {
-        self.variant_fan.populate_window_status(
-            bindings,
-            resolver,
-            sys,
-            &WindowSnapshot::default(),
-        );
+        self.variant_fan.request_details(loader, self.hwnd, bindings, resolver, None);
     }
 
     fn apply_fan_update(&mut self, update: impl FnOnce(&mut VariantFanHost) -> FanOutcome) -> bool {
@@ -533,7 +527,7 @@ unsafe extern "system" fn overflow_wndproc(
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return result;
             }
-            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN
+            WM_APP_FAN_READY | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN
             | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_TIMER | WM_MOUSEWHEEL | WM_VSCROLL
             | WM_PAINT => {}
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -545,12 +539,14 @@ unsafe extern "system" fn overflow_wndproc(
         let popup = &mut *ptr;
 
         match msg {
+            WM_APP_FAN_READY => {
+                popup.variant_fan.render_current();
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 if popup.variant_fan.is_active() {
-                    let mut pt = POINT::default();
-                    if GetCursorPos(&mut pt).is_ok()
-                        && popup.apply_fan_update(|fan| fan.on_move(pt.x, pt.y))
-                    {
+                    let pt = mouse_screen_point(hwnd, lparam);
+                    if popup.apply_fan_update(|fan| fan.on_move(pt.x, pt.y)) {
                         let _ = KillTimer(Some(hwnd), TIMER_OVERFLOW_FAN_HOLD);
                     }
                     return LRESULT(0);
@@ -584,10 +580,8 @@ unsafe extern "system" fn overflow_wndproc(
             }
             WM_LBUTTONDOWN => {
                 if popup.variant_fan.is_sticky() {
-                    let mut pt = POINT::default();
-                    if GetCursorPos(&mut pt).is_ok()
-                        && matches!(popup.variant_fan.on_down(pt.x, pt.y), FanOutcome::Cancelled)
-                    {
+                    let pt = mouse_screen_point(hwnd, lparam);
+                    if matches!(popup.variant_fan.on_down(pt.x, pt.y), FanOutcome::Cancelled) {
                         let _ = ReleaseCapture();
                         popup.pressed = None;
                         let mut win_rc = RECT::default();
@@ -609,19 +603,17 @@ unsafe extern "system" fn overflow_wndproc(
                 if let Some(idx) = hit {
                     if popup.scenes[idx].variants.len() > 1 {
                         if let Some(anchor) = popup.row_screen_rect(idx) {
-                            let mut pt = POINT::default();
-                            if GetCursorPos(&mut pt).is_ok()
-                                && popup.variant_fan.begin_press(
-                                    &popup.scenes[idx],
-                                    anchor,
-                                    popup.work_area,
-                                    FanAxis::Horizontal,
-                                    popup.dpi,
-                                    pt.x,
-                                    pt.y,
-                                    popup.app_icons.clone(),
-                                )
-                            {
+                            let pt = mouse_screen_point(hwnd, lparam);
+                            if popup.variant_fan.begin_press(
+                                &popup.scenes[idx],
+                                anchor,
+                                popup.work_area,
+                                FanAxis::Horizontal,
+                                popup.dpi,
+                                pt.x,
+                                pt.y,
+                                popup.app_icons.clone(),
+                            ) {
                                 let _ = SetCapture(hwnd);
                                 let _ = SetTimer(
                                     Some(hwnd),
@@ -658,8 +650,7 @@ unsafe extern "system" fn overflow_wndproc(
             WM_LBUTTONUP => {
                 if popup.variant_fan.is_active() {
                     let _ = KillTimer(Some(hwnd), TIMER_OVERFLOW_FAN_HOLD);
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
+                    let pt = mouse_screen_point(hwnd, lparam);
                     match popup.variant_fan.on_up(pt.x, pt.y) {
                         FanOutcome::EnteredSticky => return LRESULT(0),
                         FanOutcome::ClickDefault { .. } => {
@@ -812,6 +803,7 @@ unsafe extern "system" fn overflow_wndproc(
                 LRESULT(0)
             }
             WM_PAINT => {
+                popup.theme.app_icons.cache_only = popup.variant_fan.is_active();
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);

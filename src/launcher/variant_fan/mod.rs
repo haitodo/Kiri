@@ -1,7 +1,13 @@
 //! Interactive directional fan menu for switching scene variants without stealing focus.
 
+#[cfg(windows)]
+mod bitmap;
 pub mod geometry;
 pub mod gesture;
+#[cfg(windows)]
+mod loader;
+#[cfg(windows)]
+pub(super) use loader::{FanLoader, WM_APP_FAN_READY};
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
@@ -24,9 +30,11 @@ use crate::launcher::paint::GdiplusContext;
 use crate::platform::monitors::dip_to_px;
 use crate::platform::{WindowInstance, WindowSystem};
 use crate::scenes::bindings::BindingResolver;
-use std::cell::OnceCell;
 #[cfg(windows)]
 use std::rc::Rc;
+#[cfg(windows)]
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WindowStatus {
@@ -35,19 +43,19 @@ pub(super) enum WindowStatus {
     Unknown,
 }
 
-pub(super) type WindowSnapshot = OnceCell<Option<Vec<WindowInstance>>>;
+pub(super) type WindowSnapshot = OnceLock<Option<Vec<WindowInstance>>>;
 
 impl WindowStatus {
     pub(super) fn for_binding(
         binding: Option<&WindowBinding>,
         resolver: &BindingResolver,
-        sys: &dyn WindowSystem,
+        enumerate: impl FnOnce() -> Option<Vec<WindowInstance>>,
         snapshot: &WindowSnapshot,
     ) -> Self {
         let Some(binding) = binding else {
             return Self::Unknown;
         };
-        let Some(windows) = snapshot.get_or_init(|| sys.enumerate_windows_for_matching()) else {
+        let Some(windows) = snapshot.get_or_init(enumerate) else {
             return Self::Unknown;
         };
         if resolver.has_matching_window(binding, windows) {
@@ -62,16 +70,17 @@ fn window_statuses(
     scene: &Scene,
     bindings: &[WindowBinding],
     resolver: &BindingResolver,
-    sys: &dyn WindowSystem,
+    enumerate: impl Fn() -> Option<Vec<WindowInstance>>,
     snapshot: &WindowSnapshot,
 ) -> Vec<WindowStatus> {
-    scene.variants
+    scene
+        .variants
         .iter()
         .map(|variant| {
             WindowStatus::for_binding(
                 representative_binding(scene, Some(&variant.id), bindings),
                 resolver,
-                sys,
+                &enumerate,
                 snapshot,
             )
         })
@@ -85,18 +94,26 @@ pub enum FanOutcome {
     Opened,
     Updated,
     EnteredSticky,
-    ClickDefault { scene_id: String },
-    CommitVariant { scene_id: String, variant_id: String },
+    ClickDefault {
+        scene_id: String,
+    },
+    CommitVariant {
+        scene_id: String,
+        variant_id: String,
+    },
     Cancelled,
 }
 
 #[cfg(windows)]
 struct ActiveFanSession {
-    scene: Scene,
+    scene: Arc<Scene>,
     app_icons: Rc<LauncherIcons>,
     preferred_index: Option<usize>,
-    window_statuses: Option<Vec<WindowStatus>>,
-    layout: FanLayout,
+    details: Option<Arc<OnceLock<loader::FanDetails>>>,
+    anchor_screen: RectData,
+    work_area: RectData,
+    axis: FanAxis,
+    layout: Option<FanLayout>,
     dpi: u32,
 }
 
@@ -154,23 +171,45 @@ impl VariantFanHost {
         if scene.variants.len() < 2 {
             return None;
         }
-        let dpi = dpi.max(96);
-        let widths = self
-            .ensure_window()
-            .map(|w| w.measure_label_widths(scene, dpi))
-            .unwrap_or_else(|| vec![dip_to_px(72, dpi); scene.variants.len()]);
-        let layout = FanLayout::compute(anchor_screen, &widths, work_area, axis, dpi);
+        self.hide_window();
         let preferred_index = scene
             .preferred_variant()
             .and_then(|pref| scene.variants.iter().position(|v| v.id == pref.id));
         Some(ActiveFanSession {
-            scene: scene.clone(),
+            scene: Arc::new(scene.clone()),
             app_icons,
             preferred_index,
-            window_statuses: None,
-            layout,
-            dpi,
+            details: None,
+            anchor_screen,
+            work_area,
+            axis,
+            layout: None,
+            dpi: dpi.max(96),
         })
+    }
+
+    // Capture the mouse first. Normal clicks never create an overlay, measure
+    // text, allocate the backing surface or start the details worker.
+    fn prepare_layout(&mut self) {
+        if self.session.as_ref().is_none_or(|s| s.layout.is_some()) {
+            return;
+        }
+        let _ = self.ensure_window();
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let widths = self
+            .window
+            .as_mut()
+            .map(|w| w.measure_label_widths(&s.scene, s.dpi))
+            .unwrap_or_else(|| vec![dip_to_px(72, s.dpi); s.scene.variants.len()]);
+        s.layout = Some(FanLayout::compute(
+            s.anchor_screen,
+            &widths,
+            s.work_area,
+            s.axis,
+            s.dpi,
+        ));
     }
 
     pub(super) fn begin_press(
@@ -186,10 +225,13 @@ impl VariantFanHost {
     ) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
 
-        let Some(session) = self.build_session(scene, anchor_screen, work_area, axis, dpi, app_icons) else {
+        let Some(session) =
+            self.build_session(scene, anchor_screen, work_area, axis, dpi, app_icons)
+        else {
             return false;
         };
-        let (sys_dx, sys_dy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+        let (sys_dx, sys_dy) =
+            unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
         let min_drag = dip_to_px(5, dpi.max(96));
         let sticky_pad = dip_to_px(4, dpi.max(96));
         self.session = Some(session);
@@ -212,40 +254,48 @@ impl VariantFanHost {
         dpi: u32,
         app_icons: Rc<LauncherIcons>,
     ) -> bool {
-        let Some(session) = self.build_session(scene, anchor_screen, work_area, axis, dpi, app_icons) else {
+        let Some(session) =
+            self.build_session(scene, anchor_screen, work_area, axis, dpi, app_icons)
+        else {
             return false;
         };
         let initial = session.preferred_index.or(Some(0));
         let sticky_pad = dip_to_px(4, dpi.max(96));
         self.session = Some(session);
+        self.prepare_layout();
         self.gesture.open_sticky(initial, sticky_pad);
+        self.render_current();
         true
     }
 
     pub fn on_hold_timer(&mut self, cursor_x: i32, cursor_y: i32) -> FanOutcome {
-        let Some(ref session) = self.session else {
+        self.prepare_layout();
+        let Some(layout) = self.session.as_ref().and_then(|s| s.layout.as_ref()) else {
             return FanOutcome::None;
         };
-        let ev = self.gesture.on_hold_timer(cursor_x, cursor_y, &session.layout);
+        let ev = self.gesture.on_hold_timer(cursor_x, cursor_y, layout);
         self.apply_event(ev)
     }
 
     pub fn on_move(&mut self, cursor_x: i32, cursor_y: i32) -> FanOutcome {
-        let layout = self.session.as_ref().map(|s| &s.layout);
+        if self.gesture.starts_drag(cursor_x, cursor_y) {
+            self.prepare_layout();
+        }
+        let layout = self.session.as_ref().and_then(|s| s.layout.as_ref());
         let ev = self.gesture.on_move(cursor_x, cursor_y, layout);
         self.apply_event(ev)
     }
 
     pub fn on_down(&mut self, cursor_x: i32, cursor_y: i32) -> FanOutcome {
-        let Some(ref session) = self.session else {
+        let Some(layout) = self.session.as_ref().and_then(|s| s.layout.as_ref()) else {
             return FanOutcome::None;
         };
-        let ev = self.gesture.on_down(cursor_x, cursor_y, &session.layout);
+        let ev = self.gesture.on_down(cursor_x, cursor_y, layout);
         self.apply_event(ev)
     }
 
     pub fn on_up(&mut self, cursor_x: i32, cursor_y: i32) -> FanOutcome {
-        let layout = self.session.as_ref().map(|s| &s.layout);
+        let layout = self.session.as_ref().and_then(|s| s.layout.as_ref());
         let ev = self.gesture.on_up(cursor_x, cursor_y, layout);
         self.apply_event(ev)
     }
@@ -289,64 +339,87 @@ impl VariantFanHost {
         self.apply_event(ev)
     }
 
-    /// The launcher calls this on fan activation so the first frame includes the window statuses.
-    pub(super) fn populate_window_status(
+    /// The first frame and input never wait for desktop enumeration or icon extraction.
+    pub(super) fn request_details(
         &mut self,
+        loader: &mut FanLoader,
+        owner: windows::Win32::Foundation::HWND,
         bindings: &[WindowBinding],
         resolver: &BindingResolver,
-        sys: &dyn WindowSystem,
-        snapshot: &WindowSnapshot,
+        snapshot: Option<&Arc<WindowSnapshot>>,
     ) {
-        if self.snapshot_window_status(bindings, resolver, sys, snapshot) {
-            self.render_current();
-        }
-    }
+        use crate::launcher::paint::is_builtin_icon;
+        use crate::platform::windows::Win32WindowSystem;
 
-    fn snapshot_window_status(
-        &mut self,
-        bindings: &[WindowBinding],
-        resolver: &BindingResolver,
-        sys: &dyn WindowSystem,
-        snapshot: &WindowSnapshot,
-    ) -> bool {
         if !self.is_visible() {
-            return false;
+            return;
         }
         let Some(session) = self.session.as_mut() else {
-            return false;
+            return;
         };
-        if session.window_statuses.is_some() {
-            return false;
+        if session.details.is_some() {
+            return;
         }
-        session.window_statuses = Some(window_statuses(
-            &session.scene,
-            bindings,
-            resolver,
-            sys,
-            snapshot,
-        ));
-        true
+        let scene = &session.scene;
+        let sources: Vec<_> = scene
+            .variants
+            .iter()
+            .map(|variant| session.app_icons.for_variant(scene, &variant.id).cloned())
+            .collect();
+        let bindings: Vec<_> = bindings
+            .iter()
+            .filter(|b| b.enabled && b.belongs_to_scene(&scene.id))
+            .cloned()
+            .collect();
+        if bindings.is_empty()
+            && sources.iter().all(Option::is_none)
+            && (scene.icon.is_empty() || is_builtin_icon(&scene.icon))
+        {
+            return;
+        }
+        let resolver = resolver.clone();
+        let scene = scene.clone();
+        let snapshot = snapshot.cloned().unwrap_or_default();
+        loader.load(
+            owner,
+            session.details.insert(Arc::default()),
+            session.dpi,
+            scene.icon.clone(),
+            sources,
+            move || {
+                if bindings.is_empty() {
+                    return Vec::new();
+                }
+                // COM objects stay in the apartment that created them.
+                window_statuses(
+                    &scene,
+                    &bindings,
+                    &resolver,
+                    || Win32WindowSystem::new().enumerate_windows_for_matching(),
+                    &snapshot,
+                )
+            },
+        );
     }
 
-    fn render_current(&mut self) {
+    pub(super) fn render_current(&mut self) {
+        if !self.is_visible() {
+            return;
+        }
         let selected = self.gesture.selected_index();
         let _ = self.ensure_window();
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let Some(statuses) = session.window_statuses.as_deref() else {
-            return;
-        };
-        if let Some(window) = &mut self.window {
-            window.render(
-                &session.scene,
-                &session.layout,
-                selected,
-                session.preferred_index,
-                session.dpi,
-                &session.app_icons,
-                statuses,
-            );
+        let details = session.details.as_ref().and_then(|result| result.get());
+        if let (Some(window), Some(layout)) = (&mut self.window, &session.layout) {
+            let content = window::FanContent {
+                scene: &session.scene,
+                preferred_index: session.preferred_index,
+                dpi: session.dpi,
+                details,
+            };
+            window.render(layout, selected, &content);
         }
     }
 
@@ -359,7 +432,10 @@ impl VariantFanHost {
     fn apply_event(&mut self, ev: GestureEvent) -> FanOutcome {
         match ev {
             GestureEvent::None => FanOutcome::None,
-            GestureEvent::OpenFan { .. } => FanOutcome::Opened,
+            GestureEvent::OpenFan { .. } => {
+                self.render_current();
+                FanOutcome::Opened
+            }
             GestureEvent::SelectionChanged { .. } => {
                 if self.gesture.is_fan_visible() {
                     self.render_current();
@@ -375,7 +451,7 @@ impl VariantFanHost {
                 let scene_id = self
                     .session
                     .take()
-                    .map(|s| s.scene.id)
+                    .map(|s| s.scene.id.clone())
                     .unwrap_or_default();
                 if scene_id.is_empty() {
                     FanOutcome::None
@@ -389,7 +465,7 @@ impl VariantFanHost {
                 if let Some(s) = session {
                     if let Some(variant) = s.scene.variants.get(variant_index) {
                         return FanOutcome::CommitVariant {
-                            scene_id: s.scene.id,
+                            scene_id: s.scene.id.clone(),
                             variant_id: variant.id.clone(),
                         };
                     }

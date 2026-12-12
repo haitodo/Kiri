@@ -203,6 +203,9 @@ impl GdiThemeCache {
         if let Some(&cached) = self.image_cache.get(icon_source) {
             return cached;
         }
+        if self.app_icons.cache_only {
+            return None;
+        }
 
         let path = std::path::Path::new(icon_source);
         let loaded = if path.exists() {
@@ -913,20 +916,7 @@ pub(super) unsafe fn draw_scene_icon_in_square(
     color: u32,
     app_icon: Option<&AppIconSource>,
 ) {
-    if theme.app_icons.draw(graphics, app_icon, square) {
-        return;
-    }
-
-    let dpi = theme.cached_dpi;
-    if let Some(img) = theme.get_or_load_image(icon_name, dpi) {
-        let _ = GdipDrawImageRect(
-            graphics,
-            img,
-            square.X,
-            square.Y,
-            square.Width,
-            square.Height,
-        );
+    if draw_scene_image(graphics, theme, square, icon_name, app_icon) {
         return;
     }
 
@@ -935,10 +925,25 @@ pub(super) unsafe fn draw_scene_icon_in_square(
         square.X + square.Width / 2.0,
         square.Y + square.Height / 2.0,
         vector_half,
-        dpi,
+        theme.cached_dpi,
         icon_name,
         color,
     );
+}
+
+/// Resolving these sources can involve the shell, files or a different process.
+#[cfg(windows)]
+pub(super) unsafe fn draw_scene_image(
+    graphics: *mut GpGraphics,
+    theme: &mut GdiThemeCache,
+    square: RectF,
+    icon_name: &str,
+    app_icon: Option<&AppIconSource>,
+) -> bool {
+    theme.app_icons.draw(graphics, app_icon, square)
+        || theme.get_or_load_image(icon_name, theme.cached_dpi).is_some_and(|img| {
+            GdipDrawImageRect(graphics, img, square.X, square.Y, square.Width, square.Height) == GpOk
+        })
 }
 
 /// Shared antialiased built-in vector icon renderer used by Fixed Bar, OverflowPopup, and CursorPopup.

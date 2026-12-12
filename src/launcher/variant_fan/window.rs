@@ -4,32 +4,27 @@ use super::geometry::{
     FanItemLayout, FanLayout, PILL_DOT_CX_DIP, PILL_DOT_RADIUS_DIP, PILL_ICON_LEFT_DIP,
     PILL_ICON_SIZE_DIP, PILL_TEXT_LEFT_PAD_DIP, PILL_TEXT_RIGHT_PAD_DIP,
 };
-use super::WindowStatus;
+use super::{bitmap::Bitmap, loader::FanDetails, WindowStatus};
 use crate::config::Scene;
-use crate::launcher::app_icons::LauncherIcons;
+use crate::launcher::layered_frame::LayeredFrame;
 use crate::launcher::paint::{
-    colors, draw_rounded_rect_gradient_border, draw_scene_icon_in_square, fill_circle,
-    fill_rounded_gradient, fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
+    colors, draw_builtin_icon_gdiplus, draw_rounded_rect_gradient_border, fill_circle,
+    fill_rounded_gradient, fill_rounded_rect_gdiplus, GdiplusContext,
 };
 use crate::platform::monitors::dip_to_px;
 use std::sync::Once;
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HGDIOBJ,
-};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
 use windows::Win32::Graphics::GdiPlus::{
     DashCapRound, FontStyleBold, FontStyleRegular, GdipCreateFont, GdipCreateFontFamilyFromName,
     GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePen1, GdipCreatePen2, GdipCreateSolidFill,
     GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily,
     GdipDeleteGraphics, GdipDeletePen, GdipDeleteStringFormat, GdipDrawBeziers, GdipDrawEllipse,
-    GdipDrawString, GdipMeasureString, GdipSetInterpolationMode,
-    GdipSetPenLineCap197819, GdipSetSmoothingMode, GdipSetStringFormatAlign,
-    GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
-    GdipSetTextRenderingHint, GpBrush, GpFont, GpFontFamily, GpGraphics, GpLineGradient, GpPen,
-    GpSolidFill, GpStringFormat, InterpolationModeHighQualityBicubic, LineCapRound, Ok as GpOk,
+    GdipDrawString, GdipMeasureString, GdipSetPenLineCap197819, GdipSetSmoothingMode,
+    GdipSetStringFormatAlign, GdipSetStringFormatFlags, GdipSetStringFormatLineAlign,
+    GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GpBrush, GpFont, GpFontFamily,
+    GpGraphics, GpLineGradient, GpPen, GpSolidFill, GpStringFormat, LineCapRound, Ok as GpOk,
     PointF, RectF, SmoothingModeAntiAlias, StringAlignmentCenter, StringAlignmentNear,
     StringFormatFlagsNoWrap, StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit,
     UnitPixel, WrapModeTileFlipXY,
@@ -37,9 +32,8 @@ use windows::Win32::Graphics::GdiPlus::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 struct FontResources {
@@ -53,8 +47,11 @@ struct FontResources {
 impl FontResources {
     unsafe fn new(dpi: u32) -> Option<Self> {
         let mut family: *mut GpFontFamily = std::ptr::null_mut();
-        if GdipCreateFontFamilyFromName(w!("Segoe UI Variable Text"), std::ptr::null_mut(), &mut family)
-            != GpOk
+        if GdipCreateFontFamilyFromName(
+            w!("Segoe UI Variable Text"),
+            std::ptr::null_mut(),
+            &mut family,
+        ) != GpOk
             || family.is_null()
         {
             if GdipCreateFontFamilyFromName(w!("Segoe UI"), std::ptr::null_mut(), &mut family)
@@ -66,13 +63,7 @@ impl FontResources {
         }
         let px_size = (12.5 * dpi.max(96) as f32 / 96.0).max(11.0);
         let mut label_font: *mut GpFont = std::ptr::null_mut();
-        let _ = GdipCreateFont(
-            family,
-            px_size,
-            FontStyleBold.0,
-            UnitPixel,
-            &mut label_font,
-        );
+        let _ = GdipCreateFont(family, px_size, FontStyleBold.0, UnitPixel, &mut label_font);
         if label_font.is_null() {
             let _ = GdipCreateFont(
                 family,
@@ -131,11 +122,21 @@ impl Drop for FontResources {
     }
 }
 
+pub(super) struct FanContent<'a> {
+    pub scene: &'a Scene,
+    pub preferred_index: Option<usize>,
+    pub dpi: u32,
+    pub details: Option<&'a FanDetails>,
+}
+
 pub struct VariantFanWindow {
     hwnd: HWND,
     fonts: Option<FontResources>,
-    icon_cache: GdiThemeCache,
     visible: bool,
+    frame: Option<LayeredFrame>,
+    pills: Vec<[Option<Bitmap>; 2]>,
+    last_frame: Option<(Option<usize>, bool)>,
+    _gdiplus: GdiplusContext,
 }
 
 impl VariantFanWindow {
@@ -177,14 +178,20 @@ impl VariantFanWindow {
 
             Ok(Self {
                 hwnd,
-                fonts: FontResources::new(96),
-                icon_cache: GdiThemeCache::with_context(96, gdiplus),
+                fonts: None,
                 visible: false,
+                frame: None,
+                pills: Vec::new(),
+                last_frame: None,
+                _gdiplus: gdiplus,
             })
         }
     }
 
     pub fn hide(&mut self) {
+        self.frame = None;
+        self.pills.clear();
+        self.last_frame = None;
         if self.visible {
             self.visible = false;
             unsafe {
@@ -270,124 +277,69 @@ impl VariantFanWindow {
 
     pub(super) fn render(
         &mut self,
-        scene: &Scene,
         layout: &FanLayout,
         selected_index: Option<usize>,
-        preferred_index: Option<usize>,
-        dpi: u32,
-        app_icons: &LauncherIcons,
-        window_statuses: &[WindowStatus],
+        content: &FanContent<'_>,
     ) {
-        let dpi = dpi.max(96);
-        self.ensure_fonts(dpi);
-        self.icon_cache.ensure_dpi(dpi);
+        // Layout and labels are immutable for this gesture. A completed lookup
+        // invalidates the placeholder pills once, keeping the current selection.
+        let key = (selected_index, content.details.is_some());
+        if self.last_frame == Some(key) {
+            return;
+        }
+        if self.last_frame.is_some_and(|(_, ready)| ready != key.1) {
+            self.pills.clear();
+        }
+        self.ensure_fonts(content.dpi);
         let w = layout.bounds.width().max(1);
         let h = layout.bounds.height().max(1);
-
         unsafe {
-            let mem_dc = CreateCompatibleDC(None);
-            if mem_dc.is_invalid() {
+            let Some(mut frame) = self.frame.take().or_else(|| LayeredFrame::allocate(w, h)) else {
+                return;
+            };
+            frame.clear_transparent();
+            let mut graphics = std::ptr::null_mut();
+            if GdipCreateFromHDC(frame.dc, &mut graphics) != GpOk || graphics.is_null() {
                 return;
             }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let dib: HBITMAP = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bmp) if !bmp.is_invalid() => bmp,
-                _ => {
-                    let _ = DeleteDC(mem_dc);
-                    return;
-                }
-            };
-            let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
+            let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            self.paint_scene_fan(graphics, layout, selected_index, content);
+            let _ = GdipDeleteGraphics(graphics);
 
-            if !bits.is_null() {
-                std::ptr::write_bytes(bits as *mut u8, 0, (w as usize) * (h as usize) * 4);
-            }
-
-            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
-            if GdipCreateFromHDC(mem_dc, &mut graphics) == GpOk && !graphics.is_null() {
-                let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-                let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-                let _ = GdipSetTextRenderingHint(graphics, TextRenderingHintAntiAliasGridFit);
-                self.paint_scene_fan(
-                    graphics,
-                    scene,
-                    layout,
-                    selected_index,
-                    preferred_index,
-                    dpi,
-                    app_icons,
-                    window_statuses,
-                );
-                let _ = GdipDeleteGraphics(graphics);
-            }
-
-            let dst_pt = POINT {
+            let destination = POINT {
                 x: layout.bounds.left,
                 y: layout.bounds.top,
             };
-            let size = SIZE { cx: w, cy: h };
-            let src_pt = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                layout.bounds.left,
-                layout.bounds.top,
-                w,
-                h,
-                SWP_NOACTIVATE,
-            );
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                None,
-                Some(&dst_pt),
-                Some(&size),
-                Some(mem_dc),
-                Some(&src_pt),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
             if !self.visible {
-                self.visible = true;
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    destination.x,
+                    destination.y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE,
+                );
             }
-
-            let _ = SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(HGDIOBJ(dib.0));
-            let _ = DeleteDC(mem_dc);
+            if frame.present_at(self.hwnd, Some(&destination), 255).is_ok() {
+                self.last_frame = Some(key);
+                if !self.visible {
+                    self.visible = true;
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            self.frame = Some(frame);
         }
     }
 
     unsafe fn paint_scene_fan(
         &mut self,
         graphics: *mut GpGraphics,
-        scene: &Scene,
         layout: &FanLayout,
         selected_index: Option<usize>,
-        preferred_index: Option<usize>,
-        dpi: u32,
-        app_icons: &LauncherIcons,
-        window_statuses: &[WindowStatus],
+        content: &FanContent<'_>,
     ) {
+        let dpi = content.dpi;
         let scale = dpi as f32 / 96.0;
         let origin = PointF {
             X: (layout.origin_x - layout.bounds.left) as f32,
@@ -408,164 +360,204 @@ impl VariantFanWindow {
             .and_then(|i| layout.items.get(i))
             .map(|item| draw_selected_tether(graphics, layout, item, origin, scale));
 
-        let radius = 11.5 * scale;
-        let stroke = scale.max(1.0);
-        let inset = stroke / 2.0;
-        let dot_r = (PILL_DOT_RADIUS_DIP as f32 * 0.85) * scale;
-        let icon_size = dip_to_px(PILL_ICON_SIZE_DIP, dpi) as f32;
+        // Cache each normal/selected pill only when first needed. The curved
+        // tether stays behind the translucent pills even in a multi-column list.
+        self.pills.resize_with(layout.items.len(), Default::default);
+        let pad = dip_to_px(9, dpi);
         for item in &layout.items {
-            let Some(variant) = scene.variants.get(item.index) else {
-                continue;
+            let selected = selected_index == Some(item.index);
+            let cached = &mut self.pills[item.index][usize::from(selected)];
+            let width = item.rect.width();
+            let height = item.rect.height();
+            let x = item.rect.left - layout.bounds.left;
+            let y = item.rect.top - layout.bounds.top;
+            let fonts = self.fonts.as_ref();
+            let draw = |g, x: i32, y: i32| {
+                paint_pill(g, fonts, content, item, selected, x as f32, y as f32);
+                true
             };
-            let x = (item.rect.left - layout.bounds.left) as f32;
-            let y = (item.rect.top - layout.bounds.top) as f32;
-            let pw = item.rect.width() as f32;
-            let ph = item.rect.height() as f32;
-
-            let is_selected = selected_index == Some(item.index);
-            let is_preferred = preferred_index == Some(item.index);
-
-            // Soft 3-step concentric ambient + contact drop shadow without stepped hard edges.
-            let (ambient, mid) = if is_selected {
-                (0x182563EB, 0x221D4ED8)
-            } else {
-                (0x14000000, 0x22000000)
-            };
-            fill_rounded_rect_gdiplus(
-                graphics,
-                x - 2.0 * scale,
-                y + 4.0 * scale,
-                pw + 4.0 * scale,
-                ph + 3.0 * scale,
-                radius + 2.0 * scale,
-                ambient,
-            );
-            fill_rounded_rect_gdiplus(
-                graphics,
-                x - 1.0 * scale,
-                y + 2.5 * scale,
-                pw + 2.0 * scale,
-                ph + 1.5 * scale,
-                radius + 1.0 * scale,
-                mid,
-            );
-            fill_rounded_rect_gdiplus(
-                graphics,
-                x,
-                y + 1.25 * scale,
-                pw,
-                ph + 0.5 * scale,
-                radius,
-                0x36000000,
-            );
-
-            let (top, bottom, rim_top, rim_bottom, text_argb) = if is_selected {
-                (
-                    colors::BTN_ACTIVE_TOP_ARGB,
-                    colors::BTN_ACTIVE_BOTTOM_ARGB,
-                    0xDC8BC5FF,
-                    0x844B8EE8,
-                    0xFFFFFFFF,
-                )
-            } else if is_preferred {
-                (
-                    0xFA242A37,
-                    0xFC171B24,
-                    0x9C72A6ED,
-                    0x464B76B8,
-                    colors::TEXT_PRIMARY_ARGB,
-                )
-            } else {
-                (
-                    0xF8212530,
-                    0xFC151820,
-                    colors::RIM_TOP_ARGB,
-                    colors::RIM_BOTTOM_ARGB,
-                    0xFFD4DCE9,
-                )
-            };
-
-            fill_rounded_gradient(
-                graphics,
-                RectF {
-                    X: x,
-                    Y: y,
-                    Width: pw,
-                    Height: ph,
-                },
-                radius,
-                top,
-                bottom,
-            );
-            draw_rounded_rect_gradient_border(
-                graphics,
-                x + inset,
-                y + inset,
-                pw - stroke,
-                ph - stroke,
-                (radius - inset).max(1.0),
-                rim_top,
-                rim_bottom,
-                stroke,
-            );
-
-            let dot_cx = x + (PILL_DOT_CX_DIP as f32 * scale);
-            let dot_cy = y + ph / 2.0;
-            match window_statuses.get(item.index) {
-                Some(WindowStatus::Open) => {
-                    fill_circle(graphics, dot_cx, dot_cy, dot_r + 1.8 * scale, 0x325CF29B);
-                    fill_circle(graphics, dot_cx, dot_cy, dot_r, 0xFF5CF29B);
+            if cached.is_none() {
+                if let Some(mut image) = Bitmap::new(width + 2 * pad, height + 2 * pad) {
+                    if image.paint(|g| draw(g, pad, pad)) {
+                        *cached = Some(image);
+                    }
                 }
-                Some(WindowStatus::Missing) => {
-                    fill_circle(graphics, dot_cx, dot_cy, dot_r, 0xFF8490A3);
-                }
-                Some(WindowStatus::Unknown) | None => {}
             }
-
-            draw_scene_icon_in_square(
-                graphics,
-                &mut self.icon_cache,
-                RectF {
-                    X: x + PILL_ICON_LEFT_DIP as f32 * scale,
-                    Y: y + (ph - icon_size) / 2.0,
-                    Width: icon_size,
-                    Height: icon_size,
-                },
-                &scene.icon,
-                icon_size * 0.45,
-                text_argb,
-                app_icons.for_variant(scene, &variant.id),
-            );
-
-            if let Some(ref fonts) = self.fonts {
-                let text_left = x + PILL_TEXT_LEFT_PAD_DIP as f32 * scale;
-                let text_rect = RectF {
-                    X: text_left,
-                    Y: y,
-                    Width: (x + pw - (PILL_TEXT_RIGHT_PAD_DIP as f32 * scale) - text_left)
-                        .max(10.0),
-                    Height: ph,
-                };
-                let wide: Vec<u16> = variant.name.encode_utf16().collect();
-                let mut text_brush: *mut GpSolidFill = std::ptr::null_mut();
-                if GdipCreateSolidFill(text_argb, &mut text_brush) == GpOk && !text_brush.is_null() {
-                    let _ = GdipDrawString(
-                        graphics,
-                        windows::core::PCWSTR(wide.as_ptr()),
-                        wide.len() as i32,
-                        fonts.label_font,
-                        &text_rect,
-                        fonts.format_left,
-                        text_brush as *mut GpBrush,
-                    );
-                    let _ = GdipDeleteBrush(text_brush as *mut GpBrush);
-                }
+            if !cached
+                .as_ref()
+                .is_some_and(|image| image.draw(graphics, x - pad, y - pad))
+            {
+                draw(graphics, x, y);
             }
         }
 
         if let Some(end) = tether_end {
             fill_circle(graphics, end.X, end.Y, 4.2 * scale, 0x3660A5FA);
             fill_circle(graphics, end.X, end.Y, 2.4 * scale, 0xFF9DD0FF);
+        }
+    }
+}
+
+unsafe fn paint_pill(
+    graphics: *mut GpGraphics,
+    fonts: Option<&FontResources>,
+    content: &FanContent<'_>,
+    item: &FanItemLayout,
+    is_selected: bool,
+    x: f32,
+    y: f32,
+) {
+    let dpi = content.dpi;
+    let label = &content.scene.variants[item.index].name;
+    let status = content.details.and_then(|d| d.statuses.get(item.index));
+    let icon = content
+        .details
+        .and_then(|d| d.icons.get(item.index)?.as_ref());
+    let is_preferred = content.preferred_index == Some(item.index);
+    let pw = item.rect.width() as f32;
+    let ph = item.rect.height() as f32;
+    let scale = dpi as f32 / 96.0;
+    let radius = 11.5 * scale;
+    let stroke = scale.max(1.0);
+    let inset = stroke / 2.0;
+    let dot_r = (PILL_DOT_RADIUS_DIP as f32 * 0.85) * scale;
+    let icon_size = dip_to_px(PILL_ICON_SIZE_DIP, dpi) as f32;
+    // Soft 3-step concentric ambient + contact drop shadow without stepped hard edges.
+    let (ambient, mid) = if is_selected {
+        (0x182563EB, 0x221D4ED8)
+    } else {
+        (0x14000000, 0x22000000)
+    };
+    fill_rounded_rect_gdiplus(
+        graphics,
+        x - 2.0 * scale,
+        y + 4.0 * scale,
+        pw + 4.0 * scale,
+        ph + 3.0 * scale,
+        radius + 2.0 * scale,
+        ambient,
+    );
+    fill_rounded_rect_gdiplus(
+        graphics,
+        x - 1.0 * scale,
+        y + 2.5 * scale,
+        pw + 2.0 * scale,
+        ph + 1.5 * scale,
+        radius + 1.0 * scale,
+        mid,
+    );
+    fill_rounded_rect_gdiplus(
+        graphics,
+        x,
+        y + 1.25 * scale,
+        pw,
+        ph + 0.5 * scale,
+        radius,
+        0x36000000,
+    );
+
+    let (top, bottom, rim_top, rim_bottom, text_argb) = if is_selected {
+        (
+            colors::BTN_ACTIVE_TOP_ARGB,
+            colors::BTN_ACTIVE_BOTTOM_ARGB,
+            0xDC8BC5FF,
+            0x844B8EE8,
+            0xFFFFFFFF,
+        )
+    } else if is_preferred {
+        (
+            0xFA242A37,
+            0xFC171B24,
+            0x9C72A6ED,
+            0x464B76B8,
+            colors::TEXT_PRIMARY_ARGB,
+        )
+    } else {
+        (
+            0xF8212530,
+            0xFC151820,
+            colors::RIM_TOP_ARGB,
+            colors::RIM_BOTTOM_ARGB,
+            0xFFD4DCE9,
+        )
+    };
+
+    fill_rounded_gradient(
+        graphics,
+        RectF {
+            X: x,
+            Y: y,
+            Width: pw,
+            Height: ph,
+        },
+        radius,
+        top,
+        bottom,
+    );
+    draw_rounded_rect_gradient_border(
+        graphics,
+        x + inset,
+        y + inset,
+        pw - stroke,
+        ph - stroke,
+        (radius - inset).max(1.0),
+        rim_top,
+        rim_bottom,
+        stroke,
+    );
+
+    let dot_cx = x + (PILL_DOT_CX_DIP as f32 * scale);
+    let dot_cy = y + ph / 2.0;
+    match status {
+        Some(WindowStatus::Open) => {
+            fill_circle(graphics, dot_cx, dot_cy, dot_r + 1.8 * scale, 0x325CF29B);
+            fill_circle(graphics, dot_cx, dot_cy, dot_r, 0xFF5CF29B);
+        }
+        Some(WindowStatus::Missing) => {
+            fill_circle(graphics, dot_cx, dot_cy, dot_r, 0xFF8490A3);
+        }
+        Some(WindowStatus::Unknown) | None => {}
+    }
+
+    let icon_x = x + PILL_ICON_LEFT_DIP as f32 * scale;
+    let icon_y = y + (ph - icon_size) / 2.0;
+    let size = icon_size as i32;
+    let loaded = icon
+        .and_then(|pixels| Bitmap::from_pixels(size, size, pixels.clone()))
+        .is_some_and(|image| image.draw(graphics, icon_x.round() as i32, icon_y.round() as i32));
+    if !loaded {
+        draw_builtin_icon_gdiplus(
+            graphics,
+            icon_x + icon_size / 2.0,
+            icon_y + icon_size / 2.0,
+            icon_size * 0.45,
+            dpi,
+            &content.scene.icon,
+            text_argb,
+        );
+    }
+
+    if let Some(fonts) = fonts {
+        let text_left = x + PILL_TEXT_LEFT_PAD_DIP as f32 * scale;
+        let text_rect = RectF {
+            X: text_left,
+            Y: y,
+            Width: (x + pw - (PILL_TEXT_RIGHT_PAD_DIP as f32 * scale) - text_left).max(10.0),
+            Height: ph,
+        };
+        let wide: Vec<u16> = label.encode_utf16().collect();
+        let mut text_brush: *mut GpSolidFill = std::ptr::null_mut();
+        if GdipCreateSolidFill(text_argb, &mut text_brush) == GpOk && !text_brush.is_null() {
+            let _ = GdipDrawString(
+                graphics,
+                windows::core::PCWSTR(wide.as_ptr()),
+                wide.len() as i32,
+                fonts.label_font,
+                &text_rect,
+                fonts.format_left,
+                text_brush as *mut GpBrush,
+            );
+            let _ = GdipDeleteBrush(text_brush as *mut GpBrush);
         }
     }
 }
@@ -679,7 +671,14 @@ unsafe fn draw_circle_outline(
 ) {
     let mut pen: *mut GpPen = std::ptr::null_mut();
     if GdipCreatePen1(argb, stroke, UnitPixel, &mut pen) == GpOk && !pen.is_null() {
-        let _ = GdipDrawEllipse(graphics, pen, cx - radius, cy - radius, radius * 2.0, radius * 2.0);
+        let _ = GdipDrawEllipse(
+            graphics,
+            pen,
+            cx - radius,
+            cy - radius,
+            radius * 2.0,
+            radius * 2.0,
+        );
         let _ = GdipDeletePen(pen);
     }
 }
@@ -702,8 +701,8 @@ unsafe extern "system" fn fan_wndproc(
 mod tests {
     use super::*;
     use crate::config::{RectData, SceneVariant};
-    use crate::launcher::layered_frame::LayeredFrame;
     use crate::launcher::variant_fan::geometry::{FanAxis, FanLayout};
+    use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Graphics::Gdi::GetPixel;
 
     #[test]
@@ -741,36 +740,25 @@ mod tests {
             bottom: -19440,
         };
         let layout = FanLayout::compute(anchor, &widths, work, FanAxis::Vertical, 96);
-        let app_icons = LauncherIcons::default();
-        let statuses = [WindowStatus::Open, WindowStatus::Missing];
-        win.render(
-            &scene,
-            &layout,
-            Some(0),
-            Some(0),
-            96,
-            &app_icons,
-            &statuses,
-        );
+        let details = FanDetails {
+            statuses: vec![WindowStatus::Open, WindowStatus::Missing],
+            icons: Vec::new(),
+        };
+        let mut content = FanContent {
+            scene: &scene,
+            preferred_index: Some(0),
+            dpi: 96,
+            details: None,
+        };
+        win.render(&layout, Some(0), &content);
         assert!(win.visible);
-
+        let dc = win.frame.as_ref().unwrap().dc;
+        assert_eq!(win.last_frame, Some((Some(0), false)));
+        content.details = Some(&details);
+        win.render(&layout, Some(0), &content);
+        assert_eq!(win.last_frame, Some((Some(0), true)));
         unsafe {
-            let frame =
-                LayeredFrame::new(layout.bounds.width(), layout.bounds.height(), 0).unwrap();
-            let mut graphics = std::ptr::null_mut();
-            assert_eq!(GdipCreateFromHDC(frame.dc, &mut graphics), GpOk);
-            let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            win.paint_scene_fan(
-                graphics,
-                &scene,
-                &layout,
-                Some(0),
-                Some(0),
-                96,
-                &app_icons,
-                &statuses,
-            );
-            let _ = GdipDeleteGraphics(graphics);
+            let frame = win.frame.as_ref().unwrap();
 
             let mark_pixel = |index: usize| {
                 let item = layout
@@ -786,8 +774,12 @@ mod tests {
             assert_eq!(mark_pixel(1), COLORREF(0x00A39084));
         }
 
+        win.render(&layout, Some(1), &content);
+        assert_eq!(dc, win.frame.as_ref().unwrap().dc);
+        assert!(win.pills.iter().flatten().all(Option::is_some));
         win.hide();
         assert!(!win.visible);
+        assert!(win.pills.is_empty() && win.frame.is_none() && win.last_frame.is_none());
     }
 
     #[test]

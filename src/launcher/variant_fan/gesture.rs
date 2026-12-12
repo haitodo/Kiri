@@ -121,16 +121,23 @@ impl VariantGesture {
         GestureEvent::OpenFan { selected }
     }
 
+    pub(super) fn starts_drag(&self, x: i32, y: i32) -> bool {
+        let InternalState::Pressed {
+            press_x,
+            press_y,
+            drag_dx,
+            drag_dy,
+        } = self.state else {
+            return false;
+        };
+        (x - press_x).abs() > drag_dx || (y - press_y).abs() > drag_dy
+    }
+
     pub fn on_move(&mut self, x: i32, y: i32, layout: Option<&FanLayout>) -> GestureEvent {
         match self.state {
             InternalState::Idle => GestureEvent::None,
-            InternalState::Pressed {
-                press_x,
-                press_y,
-                drag_dx,
-                drag_dy,
-            } => {
-                if (x - press_x).abs() <= drag_dx && (y - press_y).abs() <= drag_dy {
+            InternalState::Pressed { .. } => {
+                if !self.starts_drag(x, y) {
                     return GestureEvent::None;
                 }
                 let selected = layout.and_then(|l| l.hit_fanning(x, y));
@@ -208,9 +215,10 @@ impl VariantGesture {
             InternalState::Fanning {
                 opened_by_hold,
                 has_left_deadzone,
-                selected,
+                ..
             } => {
-                let final_sel = layout.and_then(|l| l.hit_fanning(x, y)).or(selected);
+                // A fast return to the center can coalesce the last move before button-up.
+                let final_sel = layout.and_then(|l| l.hit_fanning(x, y));
                 if let Some(idx) = final_sel {
                     self.state = InternalState::Idle;
                     GestureEvent::Commit { variant_index: idx }

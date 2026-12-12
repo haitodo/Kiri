@@ -86,6 +86,95 @@ fn scene(variants: &[(&str, Option<&str>)]) -> Scene {
     }
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "offscreen Win32 drag benchmark, run with --ignored --nocapture"]
+fn benchmark_fan_selection() {
+    use super::{FanAxis, FanOutcome, VariantFanHost};
+    use crate::diagnostics::sample_resource_metrics;
+    use crate::launcher::{app_icons::LauncherIcons, paint::GdiplusContext};
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    let mut host = VariantFanHost::new(GdiplusContext::init());
+    let anchor = RectData {
+        left: -19000,
+        top: -19000,
+        right: -18940,
+        bottom: -18940,
+    };
+    let work = RectData {
+        left: -20000,
+        top: -20000,
+        right: -17000,
+        bottom: -18000,
+    };
+    for count in [5, 12] {
+        let scene = scene(&vec![("Workspace", None); count]);
+        assert!(host.begin_press(
+            &scene,
+            anchor,
+            work,
+            FanAxis::Vertical,
+            144,
+            -18970,
+            -18970,
+            Rc::new(LauncherIcons::default()),
+        ));
+        assert_eq!(host.on_hold_timer(-18970, -18970), FanOutcome::Opened);
+        let items = host
+            .session
+            .as_ref()
+            .unwrap()
+            .layout
+            .as_ref()
+            .unwrap()
+            .items
+            .clone();
+        let mut samples = Vec::new();
+        for item in items.iter().cycle().take(240) {
+            let start = Instant::now();
+            assert_eq!(
+                host.on_move(item.center_x, item.center_y),
+                FanOutcome::Updated
+            );
+            samples.push(start.elapsed());
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "{count} items at 144 dpi, 240 changes: median {:?}, p95 {:?}, max {:?}",
+            samples[120], samples[228], samples[239]
+        );
+        host.cancel();
+    }
+    let scene = scene(&[("Code", None), ("Mail", None), ("Browser", None)]);
+    let icons = Rc::new(LauncherIcons::default());
+    let before = sample_resource_metrics();
+    let mut opens = Vec::new();
+    for _ in 0..100 {
+        let start = Instant::now();
+        host.begin_press(
+            &scene,
+            anchor,
+            work,
+            FanAxis::Vertical,
+            144,
+            -18970,
+            -18970,
+            icons.clone(),
+        );
+        assert_eq!(host.on_move(-18970, -18990), FanOutcome::Opened);
+        opens.push(start.elapsed());
+        host.cancel();
+    }
+    let after = sample_resource_metrics();
+    opens.sort_unstable();
+    eprintln!(
+        "100 open/cancel cycles: median {:?}, p95 {:?}, before {before:?}, after {after:?}",
+        opens[50], opens[95]
+    );
+}
+
 fn browser_binding(id: &str, variant: &str, title: &str) -> WindowBinding {
     let mut binding = WindowBinding {
         id: id.into(),
@@ -162,11 +251,22 @@ fn scene_tile_and_variant_menu_share_the_snapshot() {
     let snapshot = WindowSnapshot::default();
     let resolver = BindingResolver::new();
     assert_eq!(
-        WindowStatus::for_binding(Some(&bindings[0]), &resolver, &sys, &snapshot),
+        WindowStatus::for_binding(
+            Some(&bindings[0]),
+            &resolver,
+            || sys.enumerate_windows_for_matching(),
+            &snapshot
+        ),
         WindowStatus::Open,
     );
     assert_eq!(
-        window_statuses(&scene, &bindings, &resolver, &sys, &snapshot),
+        window_statuses(
+            &scene,
+            &bindings,
+            &resolver,
+            || sys.enumerate_windows_for_matching(),
+            &snapshot
+        ),
         [
             WindowStatus::Open,
             WindowStatus::Missing,
@@ -190,7 +290,7 @@ fn status_scan_is_skipped_without_a_representative() {
             &scene,
             &bindings,
             &BindingResolver::new(),
-            &sys,
+            || sys.enumerate_windows_for_matching(),
             &WindowSnapshot::default(),
         ),
         [WindowStatus::Unknown]
@@ -209,7 +309,7 @@ fn a_failed_snapshot_leaves_status_unknown() {
             &scene,
             &bindings,
             &BindingResolver::new(),
-            &sys,
+            || sys.enumerate_windows_for_matching(),
             &WindowSnapshot::default(),
         ),
         [WindowStatus::Unknown]
@@ -257,7 +357,13 @@ fn live_cached_and_persisted_identities_survive_title_changes() {
     };
 
     assert_eq!(
-        window_statuses(&scene, &bindings, &resolver, &sys, &WindowSnapshot::default()),
+        window_statuses(
+            &scene,
+            &bindings,
+            &resolver,
+            || sys.enumerate_windows_for_matching(),
+            &WindowSnapshot::default()
+        ),
         [
             WindowStatus::Open,
             WindowStatus::Open,
@@ -266,7 +372,13 @@ fn live_cached_and_persisted_identities_survive_title_changes() {
     );
     sys.windows = Some(vec![reused_handle]);
     assert_eq!(
-        window_statuses(&scene, &bindings, &resolver, &sys, &WindowSnapshot::default()),
+        window_statuses(
+            &scene,
+            &bindings,
+            &resolver,
+            || sys.enumerate_windows_for_matching(),
+            &WindowSnapshot::default()
+        ),
         [WindowStatus::Missing; 3]
     );
     assert_eq!(
@@ -279,9 +391,14 @@ fn live_cached_and_persisted_identities_survive_title_changes() {
 #[cfg(windows)]
 #[test]
 fn drag_selection_reuses_the_snapshot_until_the_fan_reopens() {
-    use super::{ActiveFanSession, FanAxis, FanLayout, FanOutcome, GestureEvent, VariantFanHost};
+    use super::{FanAxis, FanLoader, FanOutcome, VariantFanHost};
     use crate::launcher::{app_icons::LauncherIcons, paint::GdiplusContext};
-    use std::rc::Rc;
+    use std::{
+        rc::Rc,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    use windows::Win32::Foundation::HWND;
 
     let scene = scene(&[("mail", None), ("calendar", None)]);
     let bindings = [
@@ -289,81 +406,90 @@ fn drag_selection_reuses_the_snapshot_until_the_fan_reopens() {
         browser_binding("calendar", "calendar", "Calendar"),
     ];
     let resolver = BindingResolver::new();
-    let mut sys = MatchingWindowSystem {
-        windows: Some(vec![browser_window("Mail")]),
-        ..MatchingWindowSystem::default()
-    };
     let mut host = VariantFanHost::new(GdiplusContext::init());
-    let make_session = || ActiveFanSession {
-        scene: scene.clone(),
-        app_icons: Rc::new(LauncherIcons::default()),
-        preferred_index: Some(0),
-        window_statuses: None,
-        layout: FanLayout::compute(
-            RectData {
-                left: 900,
-                top: 900,
-                right: 932,
-                bottom: 932,
-            },
-            &[70, 70],
-            RectData {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1040,
-            },
-            FanAxis::Vertical,
-            96,
-        ),
-        dpi: 96,
+    let mut loader = FanLoader::default();
+    let anchor = RectData {
+        left: -19000,
+        top: -19000,
+        right: -18940,
+        bottom: -18940,
+    };
+    let work = RectData {
+        left: -20000,
+        top: -20000,
+        right: -17000,
+        bottom: -18000,
+    };
+    let request = |host: &mut VariantFanHost, loader: &mut FanLoader, title| {
+        let snapshot = Arc::new(WindowSnapshot::from(Some(vec![browser_window(title)])));
+        host.request_details(
+            loader,
+            HWND::default(),
+            &bindings,
+            &resolver,
+            Some(&snapshot),
+        );
+    };
+    let statuses = |host: &VariantFanHost| {
+        let result = host.session.as_ref().unwrap().details.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while result.get().is_none() {
+            assert!(Instant::now() < deadline, "fan details never arrived");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        result.get().unwrap().statuses.clone()
     };
 
-    assert!(!host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
-    host.session = Some(make_session());
-    let layout = &host.session.as_ref().unwrap().layout;
-    host.gesture
-        .begin_press(layout.origin_x, layout.origin_y, 4, 4, 4);
-    assert!(!host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
-    assert_eq!(sys.scans.get(), 0);
-
-    let layout = &host.session.as_ref().unwrap().layout;
-    let mail = &layout.items[0];
+    assert!(host.begin_press(
+        &scene,
+        anchor,
+        work,
+        FanAxis::Vertical,
+        96,
+        -18970,
+        -18970,
+        Rc::new(LauncherIcons::default()),
+    ));
+    request(&mut host, &mut loader, "Mail");
+    let session = host.session.as_ref().unwrap();
+    assert!(session.details.is_none());
+    assert!(session.layout.is_none());
+    assert!(host.window.is_none());
+    assert_eq!(host.on_move(-18970, -18980), FanOutcome::Opened);
+    let items = host
+        .session
+        .as_ref()
+        .unwrap()
+        .layout
+        .as_ref()
+        .unwrap()
+        .items
+        .clone();
     assert_eq!(
-        host.gesture
-            .on_move(mail.center_x, mail.center_y, Some(layout)),
-        GestureEvent::OpenFan { selected: Some(0) },
+        host.on_move(items[0].center_x, items[0].center_y),
+        FanOutcome::Updated
     );
-    assert!(host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
+    request(&mut host, &mut loader, "Mail");
     assert_eq!(
-        host.session.as_ref().unwrap().window_statuses.as_deref(),
-        Some([WindowStatus::Open, WindowStatus::Missing].as_slice()),
+        host.on_move(items[1].center_x, items[1].center_y),
+        FanOutcome::Updated
     );
-
-    sys.windows = Some(vec![browser_window("Calendar")]);
-    let layout = &host.session.as_ref().unwrap().layout;
-    let calendar = &layout.items[1];
-    assert_eq!(
-        host.gesture
-            .on_move(calendar.center_x, calendar.center_y, Some(layout)),
-        GestureEvent::SelectionChanged { selected: Some(1) },
-    );
-    assert!(!host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
+    request(&mut host, &mut loader, "Calendar");
+    assert_eq!(statuses(&host), [WindowStatus::Open, WindowStatus::Missing]);
+    host.render_current();
     assert_eq!(host.gesture.selected_index(), Some(1));
-    assert_eq!(
-        host.session.as_ref().unwrap().window_statuses.as_deref(),
-        Some([WindowStatus::Open, WindowStatus::Missing].as_slice()),
-    );
-    assert_eq!(sys.scans.get(), 1);
-
     assert_eq!(host.cancel(), FanOutcome::Cancelled);
-    host.session = Some(make_session());
-    host.gesture.open_sticky(Some(1), 4);
-    assert!(host.snapshot_window_status(&bindings, &resolver, &sys, &WindowSnapshot::default()));
-    assert_eq!(
-        host.session.as_ref().unwrap().window_statuses.as_deref(),
-        Some([WindowStatus::Missing, WindowStatus::Open].as_slice()),
-    );
-    assert_eq!(host.gesture.selected_index(), Some(1));
-    assert_eq!(sys.scans.get(), 2);
+
+    assert!(host.open_sticky_keyboard(
+        &scene,
+        anchor,
+        work,
+        FanAxis::Vertical,
+        96,
+        Rc::new(LauncherIcons::default()),
+    ));
+    request(&mut host, &mut loader, "Calendar");
+    assert_eq!(statuses(&host), [WindowStatus::Missing, WindowStatus::Open]);
+    assert_eq!(host.gesture.selected_index(), Some(0));
+    assert_eq!(host.cancel(), FanOutcome::Cancelled);
 }

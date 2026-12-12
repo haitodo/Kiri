@@ -28,7 +28,7 @@ use crate::launcher::cursor_popup::{
     WM_APP_CURSOR_POPUP_FAN_STATE,
 };
 use crate::launcher::input::{
-    wheel_scene_index, HitTarget, LauncherLayout, SceneWheel,
+    mouse_screen_point, wheel_scene_index, HitTarget, LauncherLayout, SceneWheel,
 };
 use crate::launcher::menu::{show_context_menu, MenuCommand};
 use crate::launcher::overflow::{
@@ -44,7 +44,7 @@ use crate::launcher::topmost_guard::{
     TOPMOST_DEBOUNCE_MS,
 };
 use crate::launcher::variant_fan::{
-    FanAxis, FanOutcome, VariantFanHost, WindowSnapshot, HOLD_OPEN_DELAY_MS,
+    FanAxis, FanLoader, FanOutcome, VariantFanHost, HOLD_OPEN_DELAY_MS, WM_APP_FAN_READY,
 };
 use crate::platform::cursor_input::{
     CursorInput, WM_APP_CANCEL_VARIANT_FAN, WM_APP_CURSOR_POPUP_KEY, WM_APP_CURSOR_POPUP_WHEEL,
@@ -429,6 +429,8 @@ impl LauncherBarWindow {
             hovered: &self.hovered,
             pressed: &self.pressed,
         };
+        self.theme.app_icons.cache_only = self.variant_fan.is_active()
+            || matches!(self.pressed, HitTarget::SceneButton { .. });
         paint_launcher(frame.dc, &mut self.theme, &state);
         frame
             .present(
@@ -707,15 +709,18 @@ impl LauncherBarWindow {
     }
 
     fn cancel_bar_variant_fan(&mut self) {
-        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
         use windows::Win32::UI::WindowsAndMessaging::KillTimer;
 
         if self.variant_fan.is_active() {
+            // ReleaseCapture synchronously sends WM_CAPTURECHANGED.
+            let _ = self.variant_fan.cancel();
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_VARIANT_HOLD);
-                let _ = ReleaseCapture();
+                if GetCapture() == self.hwnd {
+                    let _ = ReleaseCapture();
+                }
             }
-            let _ = self.variant_fan.cancel();
             push_bar_event(
                 self.host_hwnd,
                 BarEvent::FanActiveChanged {
@@ -735,6 +740,7 @@ pub struct LauncherWindowHost {
     pub app: AppController,
     pub bars: Vec<Box<LauncherBarWindow>>,
     cursor_input: CursorInput,
+    fan_loader: FanLoader,
     cursor_popup: Option<Box<CursorPopup>>,
     popup_gdiplus: GdiplusContext,
     pub tray: Option<TrayIcon>,
@@ -823,6 +829,7 @@ impl LauncherWindowHost {
                 app,
                 bars: Vec::new(),
                 cursor_input: CursorInput::new(hwnd),
+                fan_loader: FanLoader::default(),
                 cursor_popup: None,
                 popup_gdiplus,
                 tray,
@@ -1599,11 +1606,12 @@ impl LauncherWindowHost {
                         if let Some(bar) =
                             self.bars.iter_mut().find(|b| b.hwnd.0 as usize == bar_hwnd)
                         {
-                            bar.variant_fan.populate_window_status(
+                            bar.variant_fan.request_details(
+                                &mut self.fan_loader,
+                                bar.hwnd,
                                 &self.app.config.bindings,
                                 &self.app.resolver,
-                                &*self.app.sys,
-                                &WindowSnapshot::default(),
+                                None,
                             );
                         }
                     }
@@ -1760,10 +1768,10 @@ unsafe extern "system" fn host_wndproc(
                 host.cursor_input.set_popup_fan_active(active);
                 if active {
                     if let Some(popup) = &mut host.cursor_popup {
-                        popup.populate_fan_window_status(
+                        popup.request_fan_details(
+                            &mut host.fan_loader,
                             &host.app.config.bindings,
                             &host.app.resolver,
-                            &*host.app.sys,
                         );
                     }
                 }
@@ -1777,10 +1785,10 @@ unsafe extern "system" fn host_wndproc(
                     .find(|bar| bar.hwnd.0 as usize == wparam.0)
                     .and_then(|bar| bar.overflow_popup.as_mut())
                 {
-                    overflow.populate_fan_window_status(
+                    overflow.request_fan_details(
+                        &mut host.fan_loader,
                         &host.app.config.bindings,
                         &host.app.resolver,
-                        &*host.app.sys,
                     );
                 }
                 LRESULT(0)
@@ -2028,13 +2036,11 @@ unsafe extern "system" fn bar_wndproc(
                 bar.topmost_guard.on_user_interaction();
                 bar.hide_tooltip();
                 if bar.variant_fan.is_sticky() {
-                    let mut cursor_pt = POINT::default();
-                    if GetCursorPos(&mut cursor_pt).is_ok()
-                        && matches!(
-                            bar.variant_fan.on_down(cursor_pt.x, cursor_pt.y),
-                            FanOutcome::Cancelled
-                        )
-                    {
+                    let cursor_pt = mouse_screen_point(hwnd, lparam);
+                    if matches!(
+                        bar.variant_fan.on_down(cursor_pt.x, cursor_pt.y),
+                        FanOutcome::Cancelled
+                    ) {
                         let _ = ReleaseCapture();
                         push_bar_event(
                             bar.host_hwnd,
@@ -2084,11 +2090,8 @@ unsafe extern "system" fn bar_wndproc(
                         bar.pressed = hit;
                         if let Some(slot) = bar.layout.scene_buttons.get(index) {
                             if slot.scene.variants.len() > 1 {
-                                let mut cursor_pt = POINT::default();
                                 let mut win_rc = RECT::default();
-                                if GetCursorPos(&mut cursor_pt).is_ok()
-                                    && GetWindowRect(hwnd, &mut win_rc).is_ok()
-                                {
+                                if GetWindowRect(hwnd, &mut win_rc).is_ok() {
                                     let anchor = RectData {
                                         left: win_rc.left + slot.rect.left,
                                         top: win_rc.top + slot.rect.top,
@@ -2099,15 +2102,14 @@ unsafe extern "system" fn bar_wndproc(
                                         Orientation::Horizontal => FanAxis::Vertical,
                                         Orientation::Vertical => FanAxis::Horizontal,
                                     };
-                                    let scene = slot.scene.clone();
                                     if bar.variant_fan.begin_press(
-                                        &scene,
+                                        &slot.scene,
                                         anchor,
                                         bar.work_area,
                                         axis,
                                         bar.dpi,
-                                        cursor_pt.x,
-                                        cursor_pt.y,
+                                        win_rc.left + client_x,
+                                        win_rc.top + client_y,
                                         bar.snapshot.app_icons.clone(),
                                     ) {
                                         let _ = SetCapture(hwnd);
@@ -2151,15 +2153,18 @@ unsafe extern "system" fn bar_wndproc(
                 LRESULT(0)
             }
 
+            WM_APP_FAN_READY => {
+                bar.variant_fan.render_current();
+                LRESULT(0)
+            }
+
             WM_MOUSEMOVE => {
                 if bar.variant_fan.is_active() {
-                    let mut cursor_pt = POINT::default();
-                    if GetCursorPos(&mut cursor_pt).is_ok()
-                        && matches!(
-                            bar.variant_fan.on_move(cursor_pt.x, cursor_pt.y),
-                            FanOutcome::Opened
-                        )
-                    {
+                    let cursor_pt = mouse_screen_point(hwnd, lparam);
+                    if matches!(
+                        bar.variant_fan.on_move(cursor_pt.x, cursor_pt.y),
+                        FanOutcome::Opened
+                    ) {
                         let _ = KillTimer(Some(hwnd), TIMER_VARIANT_HOLD);
                         push_bar_event(
                             bar.host_hwnd,
@@ -2242,6 +2247,7 @@ unsafe extern "system" fn bar_wndproc(
                 };
                 let steps = if bar.snapshot.launcher_cfg.show_bar
                     && bar.drag_state.is_none()
+                    && !bar.variant_fan.is_active()
                     && ScreenToClient(hwnd, &mut point).as_bool()
                     && (0..bar.layout.width_px).contains(&point.x)
                     && (0..bar.layout.height_px).contains(&point.y)
@@ -2314,8 +2320,7 @@ unsafe extern "system" fn bar_wndproc(
                 bar.hide_tooltip();
                 if bar.variant_fan.is_active() {
                     let _ = KillTimer(Some(hwnd), TIMER_VARIANT_HOLD);
-                    let mut cursor_pt = POINT::default();
-                    let _ = GetCursorPos(&mut cursor_pt);
+                    let cursor_pt = mouse_screen_point(hwnd, lparam);
                     match bar.variant_fan.on_up(cursor_pt.x, cursor_pt.y) {
                         FanOutcome::EnteredSticky => {
                             push_bar_event(
@@ -2592,6 +2597,73 @@ mod tests {
     use crate::platform::fake::FakeWindowSystem;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    #[test]
+    fn scene_drag_uses_queued_coordinates_and_releases_capture() {
+        use crate::config::SceneVariant;
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
+
+        let scene = Scene {
+            id: "work".into(),
+            variants: ["left", "center", "right"].map(|name| SceneVariant {
+                id: name.into(),
+                name: name.into(),
+                representative_binding_id: None,
+                desktop_monitor_ids: Vec::new(),
+            }).to_vec(),
+            ..Scene::default()
+        };
+        let snapshot = Rc::new(BarSnapshot {
+            app_icons: Rc::default(),
+            launcher_cfg: LauncherConfig {
+                orientation: Orientation::Horizontal,
+                always_on_top: false,
+                ..LauncherConfig::default()
+            },
+            visible_scenes: vec![scene],
+            overflow_scenes: Vec::new(),
+            active_scene_id: None,
+            scene_state: SceneState::Unknown,
+            last_known_scene_id: None,
+            active_in_overflow: false,
+            warning_count: 0,
+        });
+        let layout = snapshot.compute_layout(96);
+        let rect = layout.scene_buttons[0].rect;
+        let resolved = ResolvedLauncherBar {
+            monitor_id: "test".into(), x: 100, y: -11200, dpi: 96,
+            width_px: layout.width_px, height_px: layout.height_px,
+        };
+        let work = RectData { left: -1000, top: -12000, right: 2000, bottom: -11000 };
+        let bar = LauncherBarWindow::create_and_show(HWND::default(), &resolved, work, snapshot).unwrap();
+        let hwnd = bar.hwnd;
+        let send = |message, dy| {
+            let x = (rect.left + rect.right) / 2;
+            let y = (rect.top + rect.bottom) / 2 + dy;
+            let point = LPARAM(((y as u16 as isize) << 16) | x as isize);
+            unsafe { SendMessageW(hwnd, message, None, Some(point)) };
+        };
+        for cancel in [true, false] {
+            send(WM_LBUTTONDOWN, 0);
+            send(WM_MOUSEMOVE, -80);
+            assert!(bar.variant_fan.is_visible());
+            assert_eq!(unsafe { GetCapture() }, hwnd);
+            // No intermediate move when returning to the center before release.
+            send(WM_LBUTTONUP, if cancel { 0 } else { -80 });
+            assert!(!bar.variant_fan.is_active());
+            assert_ne!(unsafe { GetCapture() }, hwnd);
+            let selected = BAR_EVENTS.with_borrow_mut(|events| {
+                events.drain(..).find_map(|event| match event {
+                    BarEvent::SwitchScene { variant_id, .. } => variant_id,
+                    _ => None,
+                })
+            });
+            assert_eq!(selected.as_deref(), (!cancel).then_some("center"));
+        }
+    }
 
     #[test]
     fn fixed_bar_transparency_applies_on_creation_and_updates() {

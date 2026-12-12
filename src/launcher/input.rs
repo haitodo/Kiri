@@ -14,6 +14,29 @@ pub const OUTER_PADDING_DIP: i32 = 3;
 pub const ELEMENT_GAP_DIP: i32 = 2;
 pub const CORNER_RADIUS_DIP: i32 = 6;
 
+/// Use the position from the input event. Sampling the current cursor when a
+/// queued button-up is dispatched can select a different variant on fast drags.
+#[cfg(windows)]
+pub(super) fn mouse_screen_point(
+    hwnd: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::POINT {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut point = POINT {
+        x: i32::from(lparam.0 as i16),
+        y: i32::from((lparam.0 >> 16) as i16),
+    };
+    unsafe {
+        if !ClientToScreen(hwnd, &mut point).as_bool() {
+            let _ = GetCursorPos(&mut point);
+        }
+    }
+    point
+}
+
 #[derive(Default)]
 pub(super) struct SceneWheel {
     remainder: i32,

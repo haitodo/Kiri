@@ -294,6 +294,9 @@ mod native {
     #[derive(Default)]
     pub(crate) struct AppIconCache {
         images: HashMap<(AppIconSource, i32), CachedIcon>,
+        /// While handling a drag, even an expired entry is preferable to
+        /// blocking the input thread on WM_GETICON or a shell extension.
+        pub(crate) cache_only: bool,
     }
 
     struct CachedIcon {
@@ -349,6 +352,9 @@ mod native {
             // Reuse larger sources across nearby display sizes and let the renderer downsample.
             let source_size = (size.clamp(1, 128) as u32 * 2).next_power_of_two().max(48) as i32;
             let mut source = source.clone();
+            if self.cache_only {
+                return self.images.get(&(source, source_size))?.image.as_ref();
+            }
             if let AppIconSource::Window {
                 hwnd,
                 pid,
@@ -643,6 +649,27 @@ mod native {
         use super::*;
         use crate::launcher::paint::GdiplusContext;
         use windows::Win32::Graphics::GdiPlus::GdipBitmapGetPixel;
+
+        #[test]
+        fn drag_paint_neither_loads_nor_retries_icon_sources() {
+            let _gdiplus = GdiplusContext::init();
+            let source = AppIconSource::Executable(
+                std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+            );
+            let mut cache = AppIconCache {
+                cache_only: true,
+                ..Default::default()
+            };
+            assert!(unsafe { cache.image(&source, 26) }.is_none());
+            assert!(cache.images.is_empty());
+            cache.cache_only = false;
+            assert!(unsafe { cache.image(&source, 26) }.is_some());
+            let expired = Instant::now();
+            cache.images.values_mut().next().unwrap().retry_after = Some(expired);
+            cache.cache_only = true;
+            assert!(unsafe { cache.image(&source, 26) }.is_some());
+            assert_eq!(cache.images.values().next().unwrap().retry_after, Some(expired));
+        }
 
         #[test]
         fn app_icon_keeps_the_larger_source_and_its_partial_alpha() {
