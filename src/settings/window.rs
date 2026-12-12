@@ -280,18 +280,18 @@ impl SettingsPalette {
                 high_contrast: true,
             }
         } else if dark {
-            // Match --bg-chrome (#151517) and --text (#f3f3f6) in settings.css. COLORREF is BGR.
+            // Match --bg-chrome (#111318) and --text (#f0f3f8) in settings.css. COLORREF is BGR.
             Self {
-                background: COLORREF(0x17_15_15),
-                text: COLORREF(0xf6_f3_f3),
+                background: COLORREF(0x18_13_11),
+                text: COLORREF(0xf8_f3_f0),
                 dark_title_bar: true,
                 high_contrast: false,
             }
         } else {
-            // Match --bg-chrome (#f2f2f5) and --text (#18181b) in settings.css. COLORREF is BGR.
+            // Match --bg-chrome (#f1f3f7) and --text (#161b26) in settings.css. COLORREF is BGR.
             Self {
-                background: COLORREF(0xf5_f2_f2),
-                text: COLORREF(0x1b_18_18),
+                background: COLORREF(0xf7_f3_f1),
+                text: COLORREF(0x26_1b_16),
                 dark_title_bar: false,
                 high_contrast: false,
             }

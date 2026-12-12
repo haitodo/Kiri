@@ -1,4 +1,4 @@
-<div class="settings" id="settings" aria-busy="true">
+<div class="settings no-anim" id="settings" aria-busy="true">
   <aside class="sidebar">
     <div class="sidebar-top">
       <div class="brand" aria-hidden="true">
@@ -67,7 +67,8 @@
 
           <div class="section-block stack-lg" id="scene-editor" hidden>
             <div class="row wrap editor-header">
-              <div class="editor-title-group">
+              <div class="editor-title-group inline">
+                <span class="icon-box active-scene icon-sm" id="editor-scene-icon" aria-hidden="true"></span>
                 <h2 id="scene-name"></h2>
               </div>
               <div class="actions">
@@ -106,22 +107,22 @@
                 <button id="create-variant" type="button" class="secondary sm" data-edit data-icon="plus">構成を追加</button>
               </div>
               <div class="stack" id="variant-panel">
-                <div class="surface-card stack" id="scene-icon-settings" data-search-block="scene-icon">
-                  <div class="row wrap">
-                    <div class="inline">
-                      <span class="icon-box neutral" id="scene-icon-preview" aria-hidden="true"></span>
-                      <div class="identity">
-                        <h3>シーンアイコン</h3>
-                        <small id="scene-icon-context" hidden></small>
-                      </div>
+                <div class="surface-card scene-icon-card" id="scene-icon-settings" data-search-block="scene-icon">
+                  <div class="scene-icon-lead">
+                    <span class="icon-box neutral icon-lg" id="scene-icon-preview" aria-hidden="true"></span>
+                    <div class="identity">
+                      <h3>シーンアイコン</h3>
+                      <small id="scene-icon-context" hidden></small>
+                      <small id="scene-icon-status" aria-live="polite" hidden></small>
                     </div>
-                    <button id="scene-common-icon" class="ghost sm" type="button" data-focus="scene-common-icon" hidden>共通アイコンを設定…</button>
                   </div>
-                  <label class="field">
-                    <span class="field-label">アイコンに使うウィンドウ</span>
-                    <span class="select-wrap"><select id="scene-icon-window" data-focus="scene-icon-window" aria-describedby="scene-icon-status"></select><span class="select-chevron" data-icon="down" aria-hidden="true"></span></span>
-                    <small id="scene-icon-status" aria-live="polite" hidden></small>
-                  </label>
+                  <div class="scene-icon-controls">
+                    <label class="field scene-icon-field">
+                      <span class="field-label visually-hidden">アイコンに使うウィンドウ</span>
+                      <span class="select-wrap"><select id="scene-icon-window" data-focus="scene-icon-window" aria-label="アイコンに使うウィンドウ" aria-describedby="scene-icon-status"></select><span class="select-chevron" data-icon="down" aria-hidden="true"></span></span>
+                    </label>
+                    <button id="scene-common-icon" class="ghost sm" type="button" data-focus="scene-common-icon" hidden>共通アイコン…</button>
+                  </div>
                 </div>
                 <div class="row wrap">
                   <h3 id="scene-windows"></h3>
@@ -221,64 +222,66 @@
               </div>
             </div>
 
-            <div class="visual-choice-block">
-              <div class="field-head">
-                <strong>固定バーの向き</strong>
-                <small>画面上の配置に合わせて横向きまたは縦向きを選びます。</small>
-              </div>
-              <div class="visual-cards" id="orientation-cards" role="group" aria-label="固定バーの向き">
-                <button type="button" class="visual-card" data-edit data-choice-field="orientation" data-choice-value="horizontal" aria-pressed="false">
-                  <span class="visual-preview" aria-hidden="true">
-                    <span class="mini-screen">
-                      <span class="mini-bar mini-bar-h"><i></i><b></b><b></b><b></b></span>
+            <div class="visual-choice-grid">
+              <div class="visual-choice-block">
+                <div class="field-head">
+                  <strong>固定バーの向き</strong>
+                  <small>画面上の配置に合わせて横向きまたは縦向きを選びます。</small>
+                </div>
+                <div class="visual-cards" id="orientation-cards" role="group" aria-label="固定バーの向き">
+                  <button type="button" class="visual-card" data-edit data-choice-field="orientation" data-choice-value="horizontal" aria-pressed="false">
+                    <span class="visual-preview" aria-hidden="true">
+                      <span class="mini-screen">
+                        <span class="mini-bar mini-bar-h"><i></i><b></b><b></b><b></b></span>
+                      </span>
                     </span>
-                  </span>
-                  <span class="visual-label">横向き</span>
-                </button>
-                <button type="button" class="visual-card" data-edit data-choice-field="orientation" data-choice-value="vertical" aria-pressed="false">
-                  <span class="visual-preview" aria-hidden="true">
-                    <span class="mini-screen">
-                      <span class="mini-bar mini-bar-v"><i></i><b></b><b></b><b></b></span>
+                    <span class="visual-label">横向き</span>
+                  </button>
+                  <button type="button" class="visual-card" data-edit data-choice-field="orientation" data-choice-value="vertical" aria-pressed="false">
+                    <span class="visual-preview" aria-hidden="true">
+                      <span class="mini-screen">
+                        <span class="mini-bar mini-bar-v"><i></i><b></b><b></b><b></b></span>
+                      </span>
                     </span>
-                  </span>
-                  <span class="visual-label">縦向き</span>
-                </button>
+                    <span class="visual-label">縦向き</span>
+                  </button>
+                </div>
+                <select data-edit id="orientation" class="visually-hidden" tabindex="-1" aria-hidden="true">
+                  <option value="horizontal">横向き</option>
+                  <option value="vertical">縦向き</option>
+                </select>
               </div>
-              <select data-edit id="orientation" class="visually-hidden" tabindex="-1" aria-hidden="true">
-                <option value="horizontal">横向き</option>
-                <option value="vertical">縦向き</option>
-              </select>
-            </div>
 
-            <div class="visual-choice-block">
-              <div class="field-head">
-                <strong>カーソル付近で開く位置</strong>
-                <small>Ctrl の 2 回押しで開くランチャーの表示位置を選びます。</small>
-              </div>
-              <div class="visual-cards" id="popup-position-cards" role="group" aria-label="カーソル付近で開く位置">
-                <button type="button" class="visual-card" data-edit data-choice-field="cursor_popup_position" data-choice-value="scene_centered" aria-pressed="false">
-                  <span class="visual-preview" aria-hidden="true">
-                    <span class="mini-screen">
-                      <span class="mini-popup mini-popup-center"><b></b><b></b><b></b></span>
-                      <span class="mini-cursor mini-cursor-center"></span>
+              <div class="visual-choice-block">
+                <div class="field-head">
+                  <strong>カーソル付近で開く位置</strong>
+                  <small>Ctrl の 2 回押しで開くランチャーの表示位置を選びます。</small>
+                </div>
+                <div class="visual-cards" id="popup-position-cards" role="group" aria-label="カーソル付近で開く位置">
+                  <button type="button" class="visual-card" data-edit data-choice-field="cursor_popup_position" data-choice-value="scene_centered" aria-pressed="false">
+                    <span class="visual-preview" aria-hidden="true">
+                      <span class="mini-screen">
+                        <span class="mini-popup mini-popup-center"><span class="mini-popup-tiles"><b></b><b></b><b></b></span><span class="mini-popup-lines"><u></u><u></u></span></span>
+                        <span class="mini-cursor mini-cursor-center"></span>
+                      </span>
                     </span>
-                  </span>
-                  <span class="visual-label">シーンをカーソルに寄せる</span>
-                </button>
-                <button type="button" class="visual-card" data-edit data-choice-field="cursor_popup_position" data-choice-value="beside_cursor" aria-pressed="false">
-                  <span class="visual-preview" aria-hidden="true">
-                    <span class="mini-screen">
-                      <span class="mini-cursor mini-cursor-beside"></span>
-                      <span class="mini-popup mini-popup-beside"><b></b><b></b><b></b></span>
+                    <span class="visual-label">シーンをカーソルに寄せる</span>
+                  </button>
+                  <button type="button" class="visual-card" data-edit data-choice-field="cursor_popup_position" data-choice-value="beside_cursor" aria-pressed="false">
+                    <span class="visual-preview" aria-hidden="true">
+                      <span class="mini-screen">
+                        <span class="mini-cursor mini-cursor-beside"></span>
+                        <span class="mini-popup mini-popup-beside"><span class="mini-popup-tiles"><b></b><b></b><b></b></span><span class="mini-popup-lines"><u></u><u></u></span></span>
+                      </span>
                     </span>
-                  </span>
-                  <span class="visual-label">カーソルの斜め横に表示</span>
-                </button>
+                    <span class="visual-label">カーソルの斜め横に表示</span>
+                  </button>
+                </div>
+                <select data-edit id="cursor_popup_position" class="visually-hidden" tabindex="-1" aria-hidden="true">
+                  <option value="scene_centered">シーンをカーソルに寄せる</option>
+                  <option value="beside_cursor">カーソルの斜め横に表示</option>
+                </select>
               </div>
-              <select data-edit id="cursor_popup_position" class="visually-hidden" tabindex="-1" aria-hidden="true">
-                <option value="scene_centered">シーンをカーソルに寄せる</option>
-                <option value="beside_cursor">カーソルの斜め横に表示</option>
-              </select>
             </div>
 
             <div class="slider-setting" data-search-block="launcher-transparency">

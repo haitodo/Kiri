@@ -8,8 +8,8 @@ use super::WindowStatus;
 use crate::config::Scene;
 use crate::launcher::app_icons::LauncherIcons;
 use crate::launcher::paint::{
-    colors, draw_rounded_rect_border_gdiplus, draw_scene_icon_in_square, fill_rounded_gradient,
-    fill_circle, fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
+    colors, draw_rounded_rect_gradient_border, draw_scene_icon_in_square, fill_circle,
+    fill_rounded_gradient, fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
 };
 use crate::platform::monitors::dip_to_px;
 use std::sync::Once;
@@ -396,19 +396,22 @@ impl VariantFanWindow {
         let dz = layout.deadzone_radius as f32;
 
         // The ring marks the area the user can return to in order to cancel.
-        let ring_color = if selected_index.is_none() {
-            0xA660A5FA
+        let (ring_fill, ring_color, center_dot) = if selected_index.is_none() {
+            (0x5A141821, 0xB86EAFFA, 0xA893C5FD)
         } else {
-            0x4660A5FA
+            (0x2E141821, 0x5260A5FA, 0x5293C5FD)
         };
-        draw_circle_outline(graphics, origin.X, origin.Y, dz, ring_color, 1.25 * scale);
+        fill_circle(graphics, origin.X, origin.Y, dz, ring_fill);
+        draw_circle_outline(graphics, origin.X, origin.Y, dz, ring_color, 1.35 * scale);
+        fill_circle(graphics, origin.X, origin.Y, 2.0 * scale, center_dot);
         let tether_end = selected_index
             .and_then(|i| layout.items.get(i))
             .map(|item| draw_selected_tether(graphics, layout, item, origin, scale));
 
-        let radius = 11.0 * scale;
-        let stroke = scale;
-        let dot_r = PILL_DOT_RADIUS_DIP as f32 * scale;
+        let radius = 11.5 * scale;
+        let stroke = scale.max(1.0);
+        let inset = stroke / 2.0;
+        let dot_r = (PILL_DOT_RADIUS_DIP as f32 * 0.85) * scale;
         let icon_size = dip_to_px(PILL_ICON_SIZE_DIP, dpi) as f32;
         for item in &layout.items {
             let Some(variant) = scene.variants.get(item.index) else {
@@ -422,24 +425,64 @@ impl VariantFanWindow {
             let is_selected = selected_index == Some(item.index);
             let is_preferred = preferred_index == Some(item.index);
 
-            let shadow_color = if is_selected { 0x322563EB } else { 0x30000000 };
+            // Soft 3-step concentric ambient + contact drop shadow without stepped hard edges.
+            let (ambient, mid) = if is_selected {
+                (0x182563EB, 0x221D4ED8)
+            } else {
+                (0x14000000, 0x22000000)
+            };
             fill_rounded_rect_gdiplus(
                 graphics,
-                x - 1.5 * scale,
-                y + 3.0 * scale,
-                pw + 3.0 * scale,
-                ph + 2.0 * scale,
-                radius + scale,
-                shadow_color,
+                x - 2.0 * scale,
+                y + 4.0 * scale,
+                pw + 4.0 * scale,
+                ph + 3.0 * scale,
+                radius + 2.0 * scale,
+                ambient,
             );
-            fill_rounded_rect_gdiplus(graphics, x, y + 2.0 * scale, pw, ph, radius, 0x48000000);
+            fill_rounded_rect_gdiplus(
+                graphics,
+                x - 1.0 * scale,
+                y + 2.5 * scale,
+                pw + 2.0 * scale,
+                ph + 1.5 * scale,
+                radius + 1.0 * scale,
+                mid,
+            );
+            fill_rounded_rect_gdiplus(
+                graphics,
+                x,
+                y + 1.25 * scale,
+                pw,
+                ph + 0.5 * scale,
+                radius,
+                0x36000000,
+            );
 
-            let (top, bottom, border, text_argb) = if is_selected {
-                (0xFF1E3A79, 0xFF192A58, 0xBC60A5FA, 0xFFFFFFFF)
+            let (top, bottom, rim_top, rim_bottom, text_argb) = if is_selected {
+                (
+                    colors::BTN_ACTIVE_TOP_ARGB,
+                    colors::BTN_ACTIVE_BOTTOM_ARGB,
+                    0xDC8BC5FF,
+                    0x844B8EE8,
+                    0xFFFFFFFF,
+                )
             } else if is_preferred {
-                (0xF61F222A, 0xFA15171C, 0xA06085B4, colors::TEXT_PRIMARY_ARGB)
+                (
+                    0xFA242A37,
+                    0xFC171B24,
+                    0x9C72A6ED,
+                    0x464B76B8,
+                    colors::TEXT_PRIMARY_ARGB,
+                )
             } else {
-                (0xF61F222A, 0xFA15171C, 0x32FFFFFF, 0xFFCBD5E1)
+                (
+                    0xF8212530,
+                    0xFC151820,
+                    colors::RIM_TOP_ARGB,
+                    colors::RIM_BOTTOM_ARGB,
+                    0xFFD4DCE9,
+                )
             };
 
             fill_rounded_gradient(
@@ -454,12 +497,23 @@ impl VariantFanWindow {
                 top,
                 bottom,
             );
-            draw_rounded_rect_border_gdiplus(graphics, x, y, pw, ph, radius, border, stroke);
+            draw_rounded_rect_gradient_border(
+                graphics,
+                x + inset,
+                y + inset,
+                pw - stroke,
+                ph - stroke,
+                (radius - inset).max(1.0),
+                rim_top,
+                rim_bottom,
+                stroke,
+            );
 
             let dot_cx = x + (PILL_DOT_CX_DIP as f32 * scale);
             let dot_cy = y + ph / 2.0;
             match window_statuses.get(item.index) {
                 Some(WindowStatus::Open) => {
+                    fill_circle(graphics, dot_cx, dot_cy, dot_r + 1.8 * scale, 0x325CF29B);
                     fill_circle(graphics, dot_cx, dot_cy, dot_r, 0xFF5CF29B);
                 }
                 Some(WindowStatus::Missing) => {
@@ -510,7 +564,8 @@ impl VariantFanWindow {
         }
 
         if let Some(end) = tether_end {
-            fill_circle(graphics, end.X, end.Y, 2.5 * scale, 0xFF93C5FD);
+            fill_circle(graphics, end.X, end.Y, 4.2 * scale, 0x3660A5FA);
+            fill_circle(graphics, end.X, end.Y, 2.4 * scale, 0xFF9DD0FF);
         }
     }
 }
@@ -566,22 +621,30 @@ unsafe fn draw_selected_tether(
 
     let start = points[0];
     let end = points[3];
+    let mut glow_pen: *mut GpPen = std::ptr::null_mut();
+    if GdipCreatePen1(0x2260A5FA, 4.6 * scale, UnitPixel, &mut glow_pen) == GpOk
+        && !glow_pen.is_null()
+    {
+        let _ = GdipSetPenLineCap197819(glow_pen, LineCapRound, LineCapRound, DashCapRound);
+        let _ = GdipDrawBeziers(graphics, glow_pen, points.as_ptr(), points.len() as i32);
+        let _ = GdipDeletePen(glow_pen);
+    }
     let mut gradient: *mut GpLineGradient = std::ptr::null_mut();
     let mut pen: *mut GpPen = std::ptr::null_mut();
     if GdipCreateLineBrush(
         &start,
         &end,
-        0x5260A5FA,
-        0xDB60A5FA,
+        0x5E60A5FA,
+        0xEC93C5FD,
         WrapModeTileFlipXY,
         &mut gradient,
     ) == GpOk
         && !gradient.is_null()
     {
-        let _ = GdipCreatePen2(gradient as *mut GpBrush, 2.0 * scale, UnitPixel, &mut pen);
+        let _ = GdipCreatePen2(gradient as *mut GpBrush, 1.85 * scale, UnitPixel, &mut pen);
     }
     if pen.is_null() {
-        let _ = GdipCreatePen1(0xA660A5FA, 2.0 * scale, UnitPixel, &mut pen);
+        let _ = GdipCreatePen1(0xA660A5FA, 1.85 * scale, UnitPixel, &mut pen);
     }
     if !pen.is_null() {
         let _ = GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
@@ -591,7 +654,7 @@ unsafe fn draw_selected_tether(
     if !gradient.is_null() {
         let _ = GdipDeleteBrush(gradient as *mut GpBrush);
     }
-    fill_circle(graphics, start.X, start.Y, 2.5 * scale, 0xD960A5FA);
+    fill_circle(graphics, start.X, start.Y, 2.2 * scale, 0xE074B4FF);
     end
 }
 

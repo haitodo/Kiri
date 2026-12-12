@@ -37,7 +37,7 @@ const SCENE_COLUMNS: usize = 3;
 const WIDTH_DIP: i32 = 228;
 const MAX_HEIGHT_DIP: i32 = 300;
 const CURSOR_GAP_DIP: i32 = 6;
-const CORNER_RADIUS_DIP: i32 = 8;
+const CORNER_RADIUS_DIP: i32 = 10;
 
 fn bounds_beside_cursor(cursor: POINT, width: i32, height: i32, monitor: &MonitorInfoData) -> RectData {
     let work = monitor.work_area;

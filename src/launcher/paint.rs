@@ -37,16 +37,28 @@ pub fn is_builtin_icon(icon_name: &str) -> bool {
 }
 
 pub mod colors {
-    pub const BG_ARGB: u32 = 0xFF181A1F;
+    pub const BG_ARGB: u32 = 0xFF171A21;
+    pub const SURFACE_TOP_ARGB: u32 = 0xFF212530;
+    pub const SURFACE_BOTTOM_ARGB: u32 = 0xFF14171F;
+    pub const RIM_TOP_ARGB: u32 = 0x38FFFFFF;
+    pub const RIM_BOTTOM_ARGB: u32 = 0x10FFFFFF;
     pub const BORDER_ARGB: u32 = 0xFF343944;
-    pub const BTN_HOVER_ARGB: u32 = 0xFF2A2E38;
-    pub const BTN_PRESSED_ARGB: u32 = 0xFF21252E;
-    pub const BTN_ACTIVE_ARGB: u32 = 0xFF214C8A;
-    pub const BTN_ACTIVE_PRESSED_ARGB: u32 = 0xFF1A3D70;
-    pub const BTN_ACTIVE_BORDER_ARGB: u32 = 0xFF4C94F6;
-    pub const SUBTLE_HINT_ARGB: u32 = 0xFF5A739B;
-    pub const TEXT_PRIMARY_ARGB: u32 = 0xFFEAEFF7;
-    pub const TEXT_MUTED_ARGB: u32 = 0xFF8C96A8;
+    pub const BTN_HOVER_ARGB: u32 = 0x13FFFFFF;
+    pub const BTN_HOVER_BORDER_ARGB: u32 = 0x1EFFFFFF;
+    pub const BTN_PRESSED_ARGB: u32 = 0x0BFFFFFF;
+    pub const BTN_PRESSED_BORDER_ARGB: u32 = 0x14FFFFFF;
+    pub const BTN_ACTIVE_TOP_ARGB: u32 = 0xFF2B4B7C;
+    pub const BTN_ACTIVE_BOTTOM_ARGB: u32 = 0xFF1B3359;
+    pub const BTN_ACTIVE_PRESSED_TOP_ARGB: u32 = 0xFF233E68;
+    pub const BTN_ACTIVE_PRESSED_BOTTOM_ARGB: u32 = 0xFF162A4A;
+    pub const BTN_ACTIVE_RIM_TOP_ARGB: u32 = 0xCC85C1FF;
+    pub const BTN_ACTIVE_RIM_BOTTOM_ARGB: u32 = 0x6E4B8EE8;
+    pub const BTN_ACTIVE_ARGB: u32 = 0xFF234272;
+    pub const BTN_ACTIVE_PRESSED_ARGB: u32 = 0xFF1A345C;
+    pub const BTN_ACTIVE_BORDER_ARGB: u32 = 0xA860A5FA;
+    pub const SUBTLE_HINT_ARGB: u32 = 0xCC7CA4D8;
+    pub const TEXT_PRIMARY_ARGB: u32 = 0xFFEDF2FA;
+    pub const TEXT_MUTED_ARGB: u32 = 0xFF8E99AD;
 }
 
 #[cfg(windows)]
@@ -57,11 +69,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 #[cfg(windows)]
 use windows::Win32::Graphics::GdiPlus::{
-    DashCapRound, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure,
+    DashCapRound, FillModeAlternate, GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure,
     GdipCreateBitmapFromHICON, GdipCreateFromHDC, GdipCreateLineBrushFromRect, GdipCreatePath,
-    GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
-    GdipDeletePen, GdipDisposeImage, GdipDrawEllipse, GdipDrawImageRect, GdipDrawLine,
-    GdipDrawPath, GdipDrawRectangle, GdipFillEllipse, GdipFillPath, GdipLoadImageFromFile,
+    GdipCreatePen1, GdipCreatePen2, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
+    GdipDeletePath, GdipDeletePen, GdipDisposeImage, GdipDrawEllipse, GdipDrawImageRect,
+    GdipDrawLine, GdipDrawPath, GdipFillEllipse, GdipFillPath, GdipLoadImageFromFile,
     GdipSetInterpolationMode, GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode,
     GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpGraphics, GpImage,
     GpLineGradient, GpPath, GpPen, GpSolidFill, InterpolationModeHighQualityBicubic, LineCapRound,
@@ -379,6 +391,88 @@ pub unsafe fn draw_rounded_rect_border_gdiplus(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_rounded_rect_gradient_border(
+    graphics: *mut GpGraphics,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    top: u32,
+    bottom: u32,
+    stroke_w: f32,
+) {
+    let Some(path) = create_rounded_rect_path(x, y, w, h, radius) else {
+        return;
+    };
+    let grad_rect = RectF {
+        X: x - stroke_w,
+        Y: y - stroke_w,
+        Width: (w + stroke_w * 2.0).max(1.0),
+        Height: (h + stroke_w * 2.0).max(1.0),
+    };
+    let mut gradient: *mut GpLineGradient = std::ptr::null_mut();
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if GdipCreateLineBrushFromRect(
+        &grad_rect,
+        top,
+        bottom,
+        LinearGradientModeVertical,
+        WrapModeTileFlipXY,
+        &mut gradient,
+    ) == GpOk
+        && !gradient.is_null()
+    {
+        let _ = GdipCreatePen2(gradient as *mut GpBrush, stroke_w, UnitPixel, &mut pen);
+    }
+    if pen.is_null() {
+        let _ = GdipCreatePen1(top, stroke_w, UnitPixel, &mut pen);
+    }
+    if !pen.is_null() {
+        let _ = GdipSetPenLineJoin(pen, LineJoinRound);
+        let _ = GdipDrawPath(graphics, pen, path);
+        let _ = GdipDeletePen(pen);
+    }
+    if !gradient.is_null() {
+        let _ = GdipDeleteBrush(gradient as *mut GpBrush);
+    }
+    let _ = GdipDeletePath(path);
+}
+
+/// Crisp antialiased vector checkmark centered inside `(cx, cy)` with half-size `half`.
+#[cfg(windows)]
+pub(super) unsafe fn draw_checkmark_gdiplus(
+    graphics: *mut GpGraphics,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    stroke_w: f32,
+    argb: u32,
+) {
+    let mut path: *mut GpPath = std::ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) != GpOk || path.is_null() {
+        return;
+    }
+    let x1 = cx - half * 0.85;
+    let y1 = cy + half * 0.05;
+    let x2 = cx - half * 0.22;
+    let y2 = cy + half * 0.72;
+    let x3 = cx + half * 0.92;
+    let y3 = cy - half * 0.62;
+    let _ = GdipAddPathLine(path, x1, y1, x2, y2);
+    let _ = GdipAddPathLine(path, x2, y2, x3, y3);
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if GdipCreatePen1(argb, stroke_w, UnitPixel, &mut pen) == GpOk && !pen.is_null() {
+        let _ = GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
+        let _ = GdipSetPenLineJoin(pen, LineJoinRound);
+        let _ = GdipDrawPath(graphics, pen, path);
+        let _ = GdipDeletePen(pen);
+    }
+    let _ = GdipDeletePath(path);
+}
+
+#[cfg(windows)]
 pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintState<'_>) {
     let w = state.layout.width_px.max(1);
     let h = state.layout.height_px.max(1);
@@ -404,19 +498,20 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
                 Height: h as f32,
             },
             outer_radius,
-            0xFF21242C,
-            0xFF15171C,
+            colors::SURFACE_TOP_ARGB,
+            colors::SURFACE_BOTTOM_ARGB,
         );
-        // Keep the stroke inside the rounded silhouette.
+        // Keep the top-lit rim stroke cleanly inside the rounded silhouette.
         let inset = stroke / 2.0;
-        draw_rounded_rect_border_gdiplus(
+        draw_rounded_rect_gradient_border(
             graphics,
             inset,
             inset,
             w as f32 - stroke,
             h as f32 - stroke,
             outer_radius - inset,
-            0x28FFFFFF,
+            colors::RIM_TOP_ARGB,
+            colors::RIM_BOTTOM_ARGB,
             stroke,
         );
 
@@ -503,7 +598,8 @@ pub unsafe fn paint_launcher(hdc: HDC, theme: &mut GdiThemeCache, state: &PaintS
         // Overflow dots (`⋯`)
         if let Some(ref ov_rect) = state.layout.overflow_button_rect {
             let is_active = state.active_in_overflow;
-            draw_overflow_dots_gdiplus(graphics, ov_rect, is_active, dpi);
+            let is_hovered = matches!(state.hovered, HitTarget::OverflowButton);
+            draw_overflow_dots_gdiplus(graphics, ov_rect, is_active, is_hovered, dpi);
         }
 
         let _ = GdipDeleteGraphics(graphics);
@@ -518,11 +614,20 @@ unsafe fn draw_dock_grip(
     highlighted: bool,
     scale: f32,
 ) {
-    let cx = (rect.left + rect.right) as f32 / 2.0;
-    let cy = (rect.top + rect.bottom) as f32 / 2.0;
-    let dot_r = scale;
+    let shift = 1.0 * scale;
+    let (cx, cy) = match orientation {
+        Orientation::Horizontal => (
+            (rect.left + rect.right) as f32 / 2.0 - shift,
+            (rect.top + rect.bottom) as f32 / 2.0,
+        ),
+        Orientation::Vertical => (
+            (rect.left + rect.right) as f32 / 2.0,
+            (rect.top + rect.bottom) as f32 / 2.0 - shift,
+        ),
+    };
+    let dot_r = 1.05 * scale;
     let spacing = 4.5 * scale;
-    let color = if highlighted { 0xA6F1F5F9 } else { 0x4DF1F5F9 };
+    let color = if highlighted { 0xB8F1F5F9 } else { 0x52E2E8F0 };
     let mut brush: *mut GpSolidFill = std::ptr::null_mut();
     if GdipCreateSolidFill(color, &mut brush) == GpOk && !brush.is_null() {
         for short in [-0.5, 0.5] {
@@ -545,16 +650,22 @@ unsafe fn draw_dock_grip(
     }
 
     let thickness = scale.max(1.0);
+    let divider_inset = 1.5 * scale;
     let (x, y, w, h) = match orientation {
-        Orientation::Horizontal => (rect.right as f32, cy - 9.0 * scale, thickness, 18.0 * scale),
+        Orientation::Horizontal => (
+            rect.right as f32 - divider_inset,
+            cy - 8.5 * scale,
+            thickness,
+            17.0 * scale,
+        ),
         Orientation::Vertical => (
-            cx - 9.0 * scale,
-            rect.bottom as f32,
-            18.0 * scale,
+            cx - 8.5 * scale,
+            rect.bottom as f32 - divider_inset,
+            17.0 * scale,
             thickness,
         ),
     };
-    fill_rounded_rect_gdiplus(graphics, x, y, w, h, thickness / 2.0, 0x16FFFFFF);
+    fill_rounded_rect_gdiplus(graphics, x, y, w, h, thickness / 2.0, 0x1CFFFFFF);
 }
 
 #[cfg(windows)]
@@ -569,48 +680,99 @@ unsafe fn draw_button_bg_gdiplus(
     is_last_hint: bool,
     dpi: u32,
 ) {
-    let x = rect.left as f32 + 0.5;
-    let y = rect.top as f32 + 0.5;
-    let w = (rect.right - rect.left) as f32 - 1.0;
-    let h = (rect.bottom - rect.top) as f32 - 1.0;
-    let stroke = (1.0 * dpi as f32 / 96.0).max(1.0);
+    let scale = dpi as f32 / 96.0;
+    let stroke = (1.0 * scale).max(1.0);
+    let inset = stroke / 2.0;
+    let x = rect.left as f32 + inset;
+    let y = rect.top as f32 + inset;
+    let w = (rect.right - rect.left) as f32 - stroke;
+    let h = (rect.bottom - rect.top) as f32 - stroke;
+    let inner_r = (radius - inset).max(1.0);
 
     if is_active {
         let (top, bottom) = if is_pressed {
-            (0xFF253554, 0xFF1B2944)
+            (
+                colors::BTN_ACTIVE_PRESSED_TOP_ARGB,
+                colors::BTN_ACTIVE_PRESSED_BOTTOM_ARGB,
+            )
         } else {
-            (0xFF29436B, 0xFF1C3152)
+            (colors::BTN_ACTIVE_TOP_ARGB, colors::BTN_ACTIVE_BOTTOM_ARGB)
         };
         fill_rounded_gradient(
             graphics,
             RectF {
-                X: x,
-                Y: y,
-                Width: w,
-                Height: h,
+                X: rect.left as f32,
+                Y: rect.top as f32,
+                Width: (rect.right - rect.left) as f32,
+                Height: (rect.bottom - rect.top) as f32,
             },
             radius,
             top,
             bottom,
         );
-        draw_rounded_rect_border_gdiplus(graphics, x, y, w, h, radius, 0xA060A5FA, stroke);
+        draw_rounded_rect_gradient_border(
+            graphics,
+            x,
+            y,
+            w,
+            h,
+            inner_r,
+            colors::BTN_ACTIVE_RIM_TOP_ARGB,
+            colors::BTN_ACTIVE_RIM_BOTTOM_ARGB,
+            stroke,
+        );
     } else if is_pressed {
-        fill_rounded_rect_gdiplus(graphics, x, y, w, h, radius, colors::BTN_PRESSED_ARGB);
-        draw_rounded_rect_border_gdiplus(graphics, x, y, w, h, radius, colors::BORDER_ARGB, stroke);
-    } else if is_hovered {
-        fill_rounded_rect_gdiplus(graphics, x, y, w, h, radius, colors::BTN_HOVER_ARGB);
-        draw_rounded_rect_border_gdiplus(graphics, x, y, w, h, radius, colors::BORDER_ARGB, stroke);
-    }
-
-    // Subtle bottom bar when state is Unknown and this was the previous scene (Section 2.1 & 12)
-    if !is_active && is_last_hint {
-        let bar_h = (2.0 * dpi as f32 / 96.0).max(1.5);
-        let inset = (8.0 * dpi as f32 / 96.0).max(4.0);
-        let hint_w = ((rect.right - rect.left) as f32 - inset * 2.0).max(4.0);
         fill_rounded_rect_gdiplus(
             graphics,
-            rect.left as f32 + inset,
-            rect.bottom as f32 - bar_h - 1.5,
+            rect.left as f32,
+            rect.top as f32,
+            (rect.right - rect.left) as f32,
+            (rect.bottom - rect.top) as f32,
+            radius,
+            colors::BTN_PRESSED_ARGB,
+        );
+        draw_rounded_rect_border_gdiplus(
+            graphics,
+            x,
+            y,
+            w,
+            h,
+            inner_r,
+            colors::BTN_PRESSED_BORDER_ARGB,
+            stroke,
+        );
+    } else if is_hovered {
+        fill_rounded_rect_gdiplus(
+            graphics,
+            rect.left as f32,
+            rect.top as f32,
+            (rect.right - rect.left) as f32,
+            (rect.bottom - rect.top) as f32,
+            radius,
+            colors::BTN_HOVER_ARGB,
+        );
+        draw_rounded_rect_border_gdiplus(
+            graphics,
+            x,
+            y,
+            w,
+            h,
+            inner_r,
+            colors::BTN_HOVER_BORDER_ARGB,
+            stroke,
+        );
+    }
+
+    // Sleek centered bottom pill when state is Unknown and this was the previous scene (Section 2.1 & 12)
+    if !is_active && is_last_hint {
+        let bar_h = 2.5 * scale;
+        let hint_w = (9.5 * scale).min(((rect.right - rect.left) as f32 - 8.0 * scale).max(4.0));
+        let cx = (rect.left + rect.right) as f32 / 2.0;
+        let bar_y = rect.bottom as f32 - 5.0 * scale;
+        fill_rounded_rect_gdiplus(
+            graphics,
+            cx - hint_w / 2.0,
+            bar_y,
             hint_w,
             bar_h,
             bar_h / 2.0,
@@ -679,19 +841,18 @@ unsafe fn draw_dock_variant_marks(
     }
 }
 
-/// Draw a subtle two-dot indicator in the bottom-right corner of buttons/tiles with multiple variants.
+/// Draw a subtle two-dot indicator centered at `(right_cx, cy)`.
 #[cfg(windows)]
-pub(super) unsafe fn draw_variant_badge(
+pub(super) unsafe fn draw_variant_dots_at(
     graphics: *mut GpGraphics,
-    rect: RectData,
+    right_cx: f32,
+    cy: f32,
     color: u32,
     dpi: u32,
 ) {
     let scale = dpi as f32 / 96.0;
-    let r = (1.15 * scale).max(1.0);
-    let step = (3.2 * scale).max(2.6);
-    let cy = rect.bottom as f32 - (4.5 * scale).max(3.5);
-    let right_cx = rect.right as f32 - (4.8 * scale).max(3.8);
+    let r = (1.2 * scale).max(1.0);
+    let step = (3.4 * scale).max(2.8);
     let mut brush: *mut GpSolidFill = std::ptr::null_mut();
     if GdipCreateSolidFill(color, &mut brush) == GpOk && !brush.is_null() {
         for cx in [right_cx - step, right_cx] {
@@ -823,6 +984,7 @@ pub unsafe fn draw_builtin_icon_gdiplus(
             // `< / >` brackets
             let w_brk = half * 0.44;
             let h_brk = half * 0.62;
+            let slash_ext = half * 0.14;
 
             let _ = GdipDrawLine(graphics, pen, cx - w_brk, cy - h_brk, cx - half, cy);
             let _ = GdipDrawLine(graphics, pen, cx - half, cy, cx - w_brk, cy + h_brk);
@@ -835,9 +997,9 @@ pub unsafe fn draw_builtin_icon_gdiplus(
                 graphics,
                 pen,
                 cx + slash_x,
-                cy - h_brk - 1.0,
+                cy - h_brk - slash_ext,
                 cx - slash_x,
-                cy + h_brk + 1.0,
+                cy + h_brk + slash_ext,
             );
         }
         "globe" => {
@@ -854,85 +1016,125 @@ pub unsafe fn draw_builtin_icon_gdiplus(
             );
         }
         "terminal" => {
-            // Rounded-ish prompt box with `>_`
-            let bw = half * 1.9;
-            let bh = half * 1.55;
+            // Soft-rounded prompt frame with `>_`
+            let bw = half * 1.92;
+            let bh = half * 1.56;
             let left = cx - bw / 2.0;
             let top = cy - bh / 2.0;
-            let _ = GdipDrawRectangle(graphics, pen, left, top, bw, bh);
-            let px = cx - half * 0.52;
+            if let Some(frame) = create_rounded_rect_path(left, top, bw, bh, half * 0.28) {
+                let _ = GdipDrawPath(graphics, pen, frame);
+                let _ = GdipDeletePath(frame);
+            }
+            let px = cx - half * 0.50;
             let py = cy;
-            let _ = GdipDrawLine(graphics, pen, px, py - half * 0.28, px + half * 0.34, py);
-            let _ = GdipDrawLine(graphics, pen, px + half * 0.34, py, px, py + half * 0.28);
+            let _ = GdipDrawLine(graphics, pen, px, py - half * 0.26, px + half * 0.32, py);
+            let _ = GdipDrawLine(graphics, pen, px + half * 0.32, py, px, py + half * 0.26);
             let _ = GdipDrawLine(
                 graphics,
                 pen,
                 cx + half * 0.08,
-                cy + half * 0.28,
-                cx + half * 0.55,
-                cy + half * 0.28,
+                cy + half * 0.26,
+                cx + half * 0.52,
+                cy + half * 0.26,
             );
         }
         "folder" => {
             let left = cx - half;
             let right = cx + half;
-            let top = cy - half * 0.65;
+            let top = cy - half * 0.68;
             let bottom = cy + half * 0.72;
             let tab_mid = cx - half * 0.22;
             let notch_y = top + half * 0.32;
-            let _ = GdipDrawLine(graphics, pen, left, top, tab_mid, top);
-            let _ = GdipDrawLine(graphics, pen, tab_mid, top, tab_mid + half * 0.22, notch_y);
-            let _ = GdipDrawLine(graphics, pen, tab_mid + half * 0.22, notch_y, right, notch_y);
-            let _ = GdipDrawLine(graphics, pen, right, notch_y, right, bottom);
-            let _ = GdipDrawLine(graphics, pen, right, bottom, left, bottom);
-            let _ = GdipDrawLine(graphics, pen, left, bottom, left, top);
+            let mut path: *mut GpPath = std::ptr::null_mut();
+            if GdipCreatePath(FillModeAlternate, &mut path) == GpOk && !path.is_null() {
+                let _ = GdipAddPathLine(path, left, top, tab_mid, top);
+                let _ = GdipAddPathLine(path, tab_mid, top, tab_mid + half * 0.22, notch_y);
+                let _ = GdipAddPathLine(path, tab_mid + half * 0.22, notch_y, right, notch_y);
+                let _ = GdipAddPathLine(path, right, notch_y, right, bottom);
+                let _ = GdipAddPathLine(path, right, bottom, left, bottom);
+                let _ = GdipClosePathFigure(path);
+                let _ = GdipDrawPath(graphics, pen, path);
+                let _ = GdipDeletePath(path);
+            }
         }
         "mail" => {
-            let bw = half * 1.95;
-            let bh = half * 1.4;
+            let bw = half * 1.94;
+            let bh = half * 1.42;
             let left = cx - bw / 2.0;
             let top = cy - bh / 2.0;
-            let _ = GdipDrawRectangle(graphics, pen, left, top, bw, bh);
-            let _ = GdipDrawLine(graphics, pen, left, top, cx, cy + half * 0.1);
-            let _ = GdipDrawLine(graphics, pen, left + bw, top, cx, cy + half * 0.1);
+            if let Some(env) = create_rounded_rect_path(left, top, bw, bh, half * 0.26) {
+                let _ = GdipDrawPath(graphics, pen, env);
+                let _ = GdipDeletePath(env);
+            }
+            let inset = half * 0.14;
+            let _ = GdipDrawLine(graphics, pen, left + inset, top + inset, cx, cy + half * 0.12);
+            let _ = GdipDrawLine(
+                graphics,
+                pen,
+                left + bw - inset,
+                top + inset,
+                cx,
+                cy + half * 0.12,
+            );
         }
         "chat" => {
             let left = cx - half;
-            let top = cy - half * 0.75;
+            let top = cy - half * 0.76;
             let bw = half * 2.0;
-            let bh = half * 1.35;
-            let _ = GdipDrawRectangle(graphics, pen, left, top, bw, bh);
-            let _ = GdipDrawLine(
-                graphics,
-                pen,
-                cx - half * 0.45,
-                top + bh,
-                cx - half * 0.55,
-                cy + half * 0.9,
-            );
-            let _ = GdipDrawLine(
-                graphics,
-                pen,
-                cx - half * 0.55,
-                cy + half * 0.9,
-                cx - half * 0.05,
-                top + bh,
-            );
+            let bh = half * 1.32;
+            let r = half * 0.28;
+            let d = r * 2.0;
+            let mut path: *mut GpPath = std::ptr::null_mut();
+            if GdipCreatePath(FillModeAlternate, &mut path) == GpOk && !path.is_null() {
+                let _ = GdipAddPathArc(path, left, top, d, d, 180.0, 90.0);
+                let _ = GdipAddPathArc(path, left + bw - d, top, d, d, 270.0, 90.0);
+                let _ = GdipAddPathArc(path, left + bw - d, top + bh - d, d, d, 0.0, 90.0);
+                let _ = GdipAddPathLine(
+                    path,
+                    left + bw - r,
+                    top + bh,
+                    cx - half * 0.06,
+                    top + bh,
+                );
+                let _ = GdipAddPathLine(
+                    path,
+                    cx - half * 0.06,
+                    top + bh,
+                    cx - half * 0.56,
+                    cy + half * 0.88,
+                );
+                let _ = GdipAddPathLine(
+                    path,
+                    cx - half * 0.56,
+                    cy + half * 0.88,
+                    cx - half * 0.46,
+                    top + bh,
+                );
+                let _ = GdipAddPathArc(path, left, top + bh - d, d, d, 90.0, 90.0);
+                let _ = GdipClosePathFigure(path);
+                let _ = GdipDrawPath(graphics, pen, path);
+                let _ = GdipDeletePath(path);
+            }
         }
         "star" => {
-            // Crisp 4-point sparkle + small orbit or diamond star
             let r_outer = half;
-            let r_inner = half * 0.38;
+            let r_inner = half * 0.42;
             let mut pts = [(0.0f32, 0.0f32); 10];
             for (i, pt) in pts.iter_mut().enumerate() {
                 let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
                 let r = if i % 2 == 0 { r_outer } else { r_inner };
                 *pt = (cx + r * angle.cos(), cy + r * angle.sin());
             }
-            for i in 0..10 {
-                let (x1, y1) = pts[i];
-                let (x2, y2) = pts[(i + 1) % 10];
-                let _ = GdipDrawLine(graphics, pen, x1, y1, x2, y2);
+            let mut path: *mut GpPath = std::ptr::null_mut();
+            if GdipCreatePath(FillModeAlternate, &mut path) == GpOk && !path.is_null() {
+                for i in 0..10 {
+                    let (x1, y1) = pts[i];
+                    let (x2, y2) = pts[(i + 1) % 10];
+                    let _ = GdipAddPathLine(path, x1, y1, x2, y2);
+                }
+                let _ = GdipClosePathFigure(path);
+                let _ = GdipDrawPath(graphics, pen, path);
+                let _ = GdipDeletePath(path);
             }
         }
         _ => {
@@ -1051,17 +1253,20 @@ unsafe fn draw_overflow_dots_gdiplus(
     graphics: *mut GpGraphics,
     rect: &RectData,
     is_active: bool,
+    is_hovered: bool,
     dpi: u32,
 ) {
     let cx = (rect.left + rect.right) as f32 / 2.0;
     let cy = (rect.top + rect.bottom) as f32 / 2.0;
     let dot_r = (1.5 * dpi as f32 / 96.0).max(1.2);
-    let spacing = (6.0 * dpi as f32 / 96.0).max(4.5);
+    let spacing = (5.8 * dpi as f32 / 96.0).max(4.5);
 
     let color = if is_active {
-        0xFF4C94F6 // rgb(76, 148, 246)
+        0xFFEBF4FF
+    } else if is_hovered {
+        0xFFC8D3E4
     } else {
-        0xFF6E7687 // rgb(110, 118, 135)
+        0xFF7D889C
     };
 
     let mut brush: *mut GpSolidFill = std::ptr::null_mut();
@@ -1163,8 +1368,8 @@ mod tests {
                 let scale = dpi as f32 / 96.0;
                 draw_dock_grip(graphics, &rect, Orientation::Horizontal, false, scale);
                 draw_dock_grip(graphics, &rect, Orientation::Vertical, true, scale);
-                draw_overflow_dots_gdiplus(graphics, &rect, true, dpi);
-                draw_overflow_dots_gdiplus(graphics, &rect, false, dpi);
+                draw_overflow_dots_gdiplus(graphics, &rect, true, false, dpi);
+                draw_overflow_dots_gdiplus(graphics, &rect, false, true, dpi);
 
                 let _ = GdipDeleteGraphics(graphics);
                 let _ = SelectObject(hdc, old_bmp);

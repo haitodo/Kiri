@@ -354,6 +354,7 @@ function renderScenes() {
   if (scene) {
     const target = scene.target || state.target;
     byId('scene-name').textContent = scene.name;
+    byId('editor-scene-icon')?.replaceChildren(sceneArtwork(scene));
     setOptions(byId('scene-target'), [['inherit', '共通設定を使う（' + scopeLabel() + '）'], ...targetOptions(scene.target)], targetOption(scene.target));
     const hint = byId('scene-target-hint');
     hint.textContent = missingMonitor;
@@ -673,6 +674,10 @@ function renderLauncherMonitors() {
   const height = Math.max(1, Math.max(...bounds.map((r) => r.bottom)) - minY);
   const maxWidth = map.parentElement?.clientWidth ? Math.max(120, map.parentElement.clientWidth - 16) : (map.clientWidth || 210);
   const scale = Math.min(maxWidth / width, 80 / height);
+  const mapW = Math.max(1, width * scale - 4);
+  const rawH = Math.max(1, height * scale - 4);
+  const mapH = Math.max(58, rawH);
+  const offsetY = (mapH - rawH) / 2;
 
   map.replaceChildren(...monitors.map((m) => {
     const rect = m.rect;
@@ -696,13 +701,13 @@ function renderLauncherMonitors() {
     item.setAttribute('aria-pressed', String(active));
     item.title = label + primary + (m.name ? ' — ' + m.name : '');
     item.style.left = (rect.left - minX) * scale + 'px';
-    item.style.top = (rect.top - minY) * scale + 'px';
+    item.style.top = offsetY + (rect.top - minY) * scale + 'px';
     item.style.width = Math.max(1, (rect.right - rect.left) * scale - 4) + 'px';
     item.style.height = Math.max(1, (rect.bottom - rect.top) * scale - 4) + 'px';
     return item;
   }));
-  map.style.width = Math.max(1, width * scale) + 'px';
-  map.style.height = Math.max(58, height * scale) + 'px';
+  map.style.width = mapW + 'px';
+  map.style.height = mapH + 'px';
 }
 
 function renderBehavior() {
@@ -736,6 +741,10 @@ function renderMonitors(map, scene) {
   const height = Math.max(1, Math.max(...bounds.map((r) => r.bottom)) - minY);
   const maxWidth = map.parentElement?.clientWidth ? Math.max(120, map.parentElement.clientWidth - 16) : (map.clientWidth || 210);
   const scale = Math.min(maxWidth / width, (scene ? 68 : 92) / height);
+  const mapW = Math.max(1, width * scale - 4);
+  const rawH = Math.max(1, height * scale - 4);
+  const mapH = Math.max(58, rawH);
+  const offsetY = (mapH - rawH) / 2;
   map.replaceChildren(...monitors.map((m) => {
     const rect = m.rect;
     const label = '画面 ' + m.number;
@@ -746,13 +755,13 @@ function renderMonitors(map, scene) {
     item.setAttribute('aria-pressed', String(target.monitor_policy === 'all_monitors' || effective === m.id));
     item.title = label + primary + (m.name ? ' — ' + m.name : '');
     item.style.left = (rect.left - minX) * scale + 'px';
-    item.style.top = (rect.top - minY) * scale + 'px';
+    item.style.top = offsetY + (rect.top - minY) * scale + 'px';
     item.style.width = Math.max(1, (rect.right - rect.left) * scale - 4) + 'px';
     item.style.height = Math.max(1, (rect.bottom - rect.top) * scale - 4) + 'px';
     return item;
   }));
-  map.style.width = Math.max(1, width * scale) + 'px';
-  map.style.height = Math.max(58, height * scale) + 'px';
+  map.style.width = mapW + 'px';
+  map.style.height = mapH + 'px';
 }
 
 const kinds = [['folder','フォルダー'],['file','ファイル'],['website','サイト']];
@@ -872,7 +881,7 @@ function openSceneDetails() {
     scene.layouts ? el('div', 'actions', button('保存した配置を削除', () => confirm('保存した配置を削除しますか？',
       'シーンのウィンドウ登録はそのままです。', '配置を削除', () =>
         applyDialog('delete_layout', { id: scene.id })), { css: 'secondary sm', edit: true })) : null);
-  const remove = el('div', 'actions', button('シーンを削除', () => confirm('「' + scene.name + '」を削除しますか？',
+  const remove = el('div', 'actions dialog-danger-row', button('シーンを削除', () => confirm('「' + scene.name + '」を削除しますか？',
     'このシーンの切替キーと保存した配置も削除されます。ほかのシーンに共有したウィンドウは残ります。', 'シーンを削除',
     () => applyDialog('delete_scene', { id: scene.id })), { css: 'danger sm', edit: true }));
   for (const ctrl of [name, presets, pinned, order]) ctrl.disabled = state.read_only;
@@ -893,7 +902,7 @@ function openVariantEditor(edit) {
   const name = input(variant?.name || '');
   name.required = true;
   if (original) original.required = true;
-  const remove = variant ? el('div', 'actions', button('構成を削除', () => {
+  const remove = variant ? el('div', 'actions dialog-danger-row', button('構成を削除', () => {
     const caption = 'この構成だけで使うウィンドウがシーンから外れます。'
       + (scene.variants.length === 2 ? '残る構成のウィンドウはシーンに引き継ぎます。' : '');
     confirm('「' + variant.name + '」を削除しますか？', caption, '構成を削除', () =>
@@ -1039,7 +1048,7 @@ function openBinding(binding) {
       ambiguity.append(el('div', 'actions', button('対象のウィンドウを選ぶ', () => chooseCandidate(binding), { css: 'secondary sm' })));
     }
   }
-  const remove = el('div', 'actions', button('すべてのシーンから登録を解除', () =>
+  const remove = el('div', 'actions dialog-danger-row', button('すべてのシーンから登録を解除', () =>
     confirm('「' + binding.app + '」の登録を解除しますか？', '関連するすべてのシーンから外れます。', '登録を解除',
       () => applyDialog('delete_binding', { id: binding.id })), { edit: true, css: 'danger sm' }));
   openDialog(binding.app + ' の登録', binding.title || 'ウィンドウが見つかりません',
@@ -1137,7 +1146,7 @@ function openShortcut(index) {
   kind.addEventListener('change', () => { browse.hidden = kind.value === 'website'; });
   browse.hidden = kind.value === 'website';
   const order = current ? select(state.shortcuts.map((_, i) => [String(i), (i + 1) + ' 番目']), String(index)) : null;
-  const edit = current ? el('div', 'actions',
+  const edit = current ? el('div', 'actions dialog-danger-row',
     button('削除', () => confirm('ショートカットを削除しますか？', current.name, '削除',
       () => applyDialog('delete_shortcut', { index })), { css: 'danger sm' })) : null;
   openDialog(current ? 'ショートカットを編集' : 'ショートカットを追加', 'カーソル付近に開くランチャーから呼び出せます。',
@@ -1421,6 +1430,7 @@ darkScheme.addEventListener('change', syncAppearance);
 request('initialize').then((extra) => {
   onboarding = Boolean(extra.first_run);
   go(requestedPage || extra.page);
+  requestAnimationFrame(() => root.classList.remove('no-anim'));
   // A hidden WebView can throttle animation callbacks. Signal after updating the DOM.
   bridge.postMessage({ request_id: 0, action: 'rendered', dark: darkScheme.matches });
 }).catch(() => bridge.postMessage({ request_id: 0, action: 'startup_failed' }));

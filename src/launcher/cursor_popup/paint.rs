@@ -3,7 +3,11 @@
 use super::{win_rect, CursorPopup, Hit, WindowStatus, CORNER_RADIUS_DIP};
 use crate::config::{RectData, ShortcutKind};
 use crate::launcher::layered_frame::LayeredFrame;
-use crate::launcher::paint::{draw_scene_icon_in_square, draw_variant_badge, fill_circle};
+use crate::launcher::paint::{
+    colors, draw_rounded_rect_border_gdiplus, draw_rounded_rect_gradient_border,
+    draw_scene_icon_in_square, draw_variant_dots_at, fill_circle, fill_rounded_gradient,
+    fill_rounded_rect_gdiplus,
+};
 use crate::platform::monitors::dip_to_px;
 use crate::platform::windows::apps_use_dark_theme;
 use std::ptr::null_mut;
@@ -13,16 +17,13 @@ use windows::Win32::Graphics::Gdi::{
     CreateFontW, DeleteObject, DrawTextW, GetStockObject, SelectObject, SetBkMode, SetTextColor,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
     DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, FW_NORMAL, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::Graphics::GdiPlus::{
-    DashCapRound, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC,
-    GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
-    GdipDeletePath, GdipDeletePen, GdipDrawLines, GdipFillPath,
-    GdipFillRectangleI, GdipSetInterpolationMode, GdipSetPenLineCap197819, GdipSetPenLineJoin,
-    GdipSetSmoothingMode, GdipSetSolidFillColor, GpGraphics, GpSolidFill,
-    InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound, Ok as GpOk, PointF, RectF,
-    SmoothingModeAntiAlias, UnitPixel,
+    DashCapRound, GdipCreateFromHDC, GdipCreatePen1, GdipDeleteGraphics, GdipDeletePen,
+    GdipDrawLines, GdipSetInterpolationMode, GdipSetPenLineCap197819, GdipSetPenLineJoin,
+    GdipSetSmoothingMode, GpGraphics, InterpolationModeHighQualityBicubic, LineCapRound,
+    LineJoinRound, Ok as GpOk, PointF, RectF, SmoothingModeAntiAlias, UnitPixel,
 };
 
 use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, PRF_NONCLIENT, WM_PRINT};
@@ -30,44 +31,77 @@ use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, PRF_NONCLIENT, WM_
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PopupPalette {
     surface: u32,
+    surface_top: u32,
+    surface_bottom: u32,
+    rim_top: u32,
+    rim_bottom: u32,
+    divider: u32,
     tile: u32,
-    text: u32,
-    muted: u32,
-    border: u32,
+    tile_border: u32,
     hover: u32,
-    active: u32,
+    hover_border: u32,
+    active_top: u32,
+    active_bottom: u32,
+    active_rim_top: u32,
+    active_rim_bottom: u32,
+    focus_ring: u32,
+    text: u32,
+    active_text: u32,
+    muted: u32,
     accent: u32,
-    active_border: u32,
     window_open: u32,
+    window_open_halo: u32,
     window_missing: u32,
 }
 
 impl PopupPalette {
     const LIGHT: Self = Self {
-        surface: 0xfcfcfd,
-        tile: 0xf3f5f8,
-        text: 0x1b2635,
-        muted: 0x4b5665,
-        border: 0xd7dde6,
-        hover: 0xeaf0f7,
-        active: 0xe3eeff,
-        accent: 0x0f52a0,
-        active_border: 0x91b3e2,
-        window_open: 0xFF0B783D,
-        window_missing: 0xFF778293,
+        surface: 0xfbfcfe,
+        surface_top: 0xFFffffff,
+        surface_bottom: 0xFFf5f7fb,
+        rim_top: 0xFFc4cfdf,
+        rim_bottom: 0xFFd1dbe8,
+        divider: 0xFFe6ecf3,
+        tile: 0xFFf2f5f9,
+        tile_border: 0xFFe3e9f2,
+        hover: 0xFFe8eef7,
+        hover_border: 0xFFced8e7,
+        active_top: 0xFFedf4ff,
+        active_bottom: 0xFFddeaff,
+        active_rim_top: 0xFF5b94eb,
+        active_rim_bottom: 0xFF7eaeeF,
+        focus_ring: 0xFF3b82f6,
+        text: 0x172030,
+        active_text: 0x154b96,
+        muted: 0x566478,
+        accent: 0x1a56ad,
+        window_open: 0xFF108946,
+        window_open_halo: 0x2E16A34A,
+        window_missing: 0xFF8390A3,
     };
     const DARK: Self = Self {
-        surface: 0x20242c,
-        tile: 0x282e38,
-        text: 0xf2f5fb,
-        muted: 0xb7c2d1,
-        border: 0x3b4451,
-        hover: 0x303b4a,
-        active: 0x283f60,
-        accent: 0xbdd8ff,
-        active_border: 0x5b83bc,
+        surface: 0x191c24,
+        surface_top: colors::SURFACE_TOP_ARGB,
+        surface_bottom: colors::SURFACE_BOTTOM_ARGB,
+        rim_top: colors::RIM_TOP_ARGB,
+        rim_bottom: colors::RIM_BOTTOM_ARGB,
+        divider: 0x1AFFFFFF,
+        tile: 0xFF232834,
+        tile_border: 0x16FFFFFF,
+        hover: 0xFF2C3343,
+        hover_border: 0x28FFFFFF,
+        active_top: colors::BTN_ACTIVE_TOP_ARGB,
+        active_bottom: colors::BTN_ACTIVE_BOTTOM_ARGB,
+        active_rim_top: colors::BTN_ACTIVE_RIM_TOP_ARGB,
+        active_rim_bottom: colors::BTN_ACTIVE_RIM_BOTTOM_ARGB,
+        focus_ring: 0xCC60A5FA,
+        text: 0xecf1f9,
+        active_text: 0xffffff,
+        muted: 0x9aa6ba,
+        accent: 0xc2ddff,
         window_open: 0xFF5CF29B,
-        window_missing: 0xFF8490A3,
+        window_open_halo: 0x365CF29B,
+        window_missing: 0xFF7F8B9F,
     };
 
     pub(super) fn system() -> Self {
@@ -82,6 +116,7 @@ impl PopupPalette {
 pub(super) struct PopupFonts {
     body: HFONT,
     tile: HFONT,
+    tile_active: HFONT,
 }
 
 impl PopupFonts {
@@ -107,13 +142,14 @@ impl PopupFonts {
         Self {
             body: create(12, FW_NORMAL.0 as i32),
             tile: create(11, FW_NORMAL.0 as i32),
+            tile_active: create(11, FW_SEMIBOLD.0 as i32),
         }
     }
 }
 
 impl Drop for PopupFonts {
     fn drop(&mut self) {
-        for font in [self.body, self.tile] {
+        for font in [self.body, self.tile, self.tile_active] {
             if !font.is_invalid() {
                 let _ = unsafe { DeleteObject(font.into()) };
             }
@@ -154,48 +190,141 @@ impl CursorPopup {
 
     unsafe fn paint_shapes(&mut self, canvas: &Canvas, frame: RectData) {
         let px = |dip| dip_to_px(dip, self.dpi);
+        let scale = self.dpi as f32 / 96.0;
         let palette = self.palette;
-        let border = px(1);
-        let radius = px(CORNER_RADIUS_DIP);
-        canvas.fill(frame, radius, palette.border);
-        canvas.fill(inset(frame, border), radius - border, palette.surface);
+        let stroke = scale.max(1.0);
+        let inset = stroke / 2.0;
+        let outer_radius = CORNER_RADIUS_DIP as f32 * scale;
+
+        fill_rounded_gradient(
+            canvas.graphics,
+            RectF {
+                X: frame.left as f32,
+                Y: frame.top as f32,
+                Width: frame.width() as f32,
+                Height: frame.height() as f32,
+            },
+            outer_radius,
+            palette.surface_top,
+            palette.surface_bottom,
+        );
+        draw_rounded_rect_gradient_border(
+            canvas.graphics,
+            frame.left as f32 + inset,
+            frame.top as f32 + inset,
+            (frame.width() as f32 - stroke).max(1.0),
+            (frame.height() as f32 - stroke).max(1.0),
+            (outer_radius - inset).max(1.0),
+            palette.rim_top,
+            palette.rim_bottom,
+            stroke,
+        );
 
         if let Some(top) = self.layout.divider_top {
+            let line_h = stroke.min(1.5).max(1.0);
             if let Some(rect) = self.viewport_rect(RectData {
-                left: self.layout.pad,
-                right: self.width - self.layout.pad,
+                left: self.layout.pad + px(2),
+                right: self.width - self.layout.pad - px(2),
                 top,
-                bottom: top + border,
+                bottom: top + line_h.ceil() as i32,
             }) {
-                canvas.fill(rect, 0, palette.border);
+                fill_rounded_rect_gdiplus(
+                    canvas.graphics,
+                    rect.left as f32,
+                    rect.top as f32,
+                    rect.width() as f32,
+                    line_h,
+                    line_h / 2.0,
+                    palette.divider,
+                );
             }
         }
 
-        let icon_size = px(14);
-        let tile_radius = px(5);
+        let icon_size = px(16);
+        let tile_radius = 7.0 * scale;
+        let dot_r = 2.15 * scale;
         for (index, scene) in self.scenes.iter().enumerate() {
             let Some(rect) = self.viewport_rect(self.layout.scene(index, self.width)) else {
                 continue;
             };
             let active = self.active_scene_id.as_deref() == Some(scene.id.as_str());
             let focused = self.keyboard_focus == Some(Hit::Scene(index));
+            let hovered = self.hover == Some(Hit::Scene(index));
+
+            let rx = rect.left as f32;
+            let ry = rect.top as f32;
+            let rw = rect.width() as f32;
+            let rh = rect.height() as f32;
+            let bx = rx + inset;
+            let by = ry + inset;
+            let bw = (rw - stroke).max(1.0);
+            let bh = (rh - stroke).max(1.0);
+            let inner_r = (tile_radius - inset).max(1.0);
+
             if active {
-                canvas.fill(rect, tile_radius, palette.active_border);
-                canvas.fill(inset(rect, border), tile_radius - border, palette.active);
+                fill_rounded_gradient(
+                    canvas.graphics,
+                    RectF {
+                        X: rx,
+                        Y: ry,
+                        Width: rw,
+                        Height: rh,
+                    },
+                    tile_radius,
+                    palette.active_top,
+                    palette.active_bottom,
+                );
+                draw_rounded_rect_gradient_border(
+                    canvas.graphics,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    inner_r,
+                    palette.active_rim_top,
+                    palette.active_rim_bottom,
+                    stroke,
+                );
             } else if focused {
-                canvas.fill(rect, tile_radius, palette.active_border);
-                canvas.fill(inset(rect, border), tile_radius - border, palette.hover);
+                fill_rounded_rect_gdiplus(canvas.graphics, rx, ry, rw, rh, tile_radius, palette.hover);
+                draw_rounded_rect_border_gdiplus(
+                    canvas.graphics,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    inner_r,
+                    palette.focus_ring,
+                    stroke,
+                );
+            } else if hovered {
+                fill_rounded_rect_gdiplus(canvas.graphics, rx, ry, rw, rh, tile_radius, palette.hover);
+                draw_rounded_rect_border_gdiplus(
+                    canvas.graphics,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    inner_r,
+                    palette.hover_border,
+                    stroke,
+                );
             } else {
-                let fill = if self.hover == Some(Hit::Scene(index)) {
-                    palette.hover
-                } else {
-                    palette.tile
-                };
-                canvas.fill(rect, tile_radius, fill);
+                fill_rounded_rect_gdiplus(canvas.graphics, rx, ry, rw, rh, tile_radius, palette.tile);
+                draw_rounded_rect_border_gdiplus(
+                    canvas.graphics,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    inner_r,
+                    palette.tile_border,
+                    stroke,
+                );
             }
 
             let x = rect.left + (rect.width() - icon_size) / 2;
-            let y = rect.top + px(6);
+            let y = rect.top + px(5);
             draw_scene_icon_in_square(
                 canvas.graphics,
                 &mut self.icon_cache,
@@ -206,36 +335,47 @@ impl CursorPopup {
                     Height: icon_size as f32,
                 },
                 &scene.icon,
-                icon_size as f32 * 0.45,
-                0xFF00_0000 | if active { palette.accent } else { palette.text },
+                icon_size as f32 * 0.42,
+                0xFF00_0000 | if active { palette.active_text } else { palette.text },
                 self.app_icons.for_scene(scene),
             );
-            let window_color = match self.scene_window_statuses.get(index) {
-                Some(WindowStatus::Open) => Some(palette.window_open),
-                Some(WindowStatus::Missing) => Some(palette.window_missing),
-                Some(WindowStatus::Unknown) | None => None,
-            };
-            if let Some(color) = window_color {
-                fill_circle(
-                    canvas.graphics,
-                    (rect.right - px(7)) as f32,
-                    (rect.top + px(7)) as f32,
-                    px(3) as f32,
-                    color,
-                );
+
+            let corner_cy = rect.top as f32 + 6.5 * scale;
+            let status = self.scene_window_statuses.get(index).copied();
+            match status {
+                Some(WindowStatus::Open) => {
+                    let dot_cx = rect.right as f32 - 6.5 * scale;
+                    fill_circle(
+                        canvas.graphics,
+                        dot_cx,
+                        corner_cy,
+                        dot_r + 1.5 * scale,
+                        palette.window_open_halo,
+                    );
+                    fill_circle(canvas.graphics, dot_cx, corner_cy, dot_r, palette.window_open);
+                }
+                Some(WindowStatus::Missing) => {
+                    let dot_cx = rect.right as f32 - 6.5 * scale;
+                    fill_circle(
+                        canvas.graphics,
+                        dot_cx,
+                        corner_cy,
+                        dot_r,
+                        palette.window_missing,
+                    );
+                }
+                Some(WindowStatus::Unknown) | None => {}
             }
             if scene.variants.len() > 1 {
-                let badge_color = 0xB800_0000 | if active { palette.accent } else { palette.muted };
-                let badge_rect = RectData {
-                    right: rect.right - if window_color.is_some() { px(8) } else { 0 },
-                    bottom: rect.top + px(11),
-                    ..rect
-                };
-                draw_variant_badge(canvas.graphics, badge_rect, badge_color, self.dpi);
+                let badge_color = 0xC400_0000 | if active { palette.accent } else { palette.muted };
+                let has_dot = matches!(status, Some(WindowStatus::Open | WindowStatus::Missing));
+                let right_cx = rect.right as f32 - if has_dot { 12.5 * scale } else { 5.8 * scale };
+                draw_variant_dots_at(canvas.graphics, right_cx, corner_cy, badge_color, self.dpi);
             }
         }
 
-        let row_radius = px(4);
+        let shortcut_icon = px(14);
+        let row_radius = 6.0 * scale;
         for index in 0..self.shortcuts.len().max(1) {
             let Some(rect) = self.viewport_rect(self.layout.shortcut(index, self.width)) else {
                 continue;
@@ -246,11 +386,43 @@ impl CursorPopup {
             } else {
                 Hit::Settings
             };
-            if self.keyboard_focus == Some(hit) {
-                canvas.fill(rect, row_radius, palette.active_border);
-                canvas.fill(inset(rect, border), row_radius - border, palette.hover);
-            } else if self.hover == Some(hit) {
-                canvas.fill(rect, row_radius, palette.hover);
+            let focused = self.keyboard_focus == Some(hit);
+            let hovered = self.hover == Some(hit);
+
+            let rx = rect.left as f32;
+            let ry = rect.top as f32;
+            let rw = rect.width() as f32;
+            let rh = rect.height() as f32;
+            let bx = rx + inset;
+            let by = ry + inset;
+            let bw = (rw - stroke).max(1.0);
+            let bh = (rh - stroke).max(1.0);
+            let inner_r = (row_radius - inset).max(1.0);
+
+            if focused {
+                fill_rounded_rect_gdiplus(canvas.graphics, rx, ry, rw, rh, row_radius, palette.hover);
+                draw_rounded_rect_border_gdiplus(
+                    canvas.graphics,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    inner_r,
+                    palette.focus_ring,
+                    stroke,
+                );
+            } else if hovered {
+                fill_rounded_rect_gdiplus(canvas.graphics, rx, ry, rw, rh, row_radius, palette.hover);
+                draw_rounded_rect_border_gdiplus(
+                    canvas.graphics,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    inner_r,
+                    palette.hover_border,
+                    stroke,
+                );
             }
             if let Some(shortcut) = shortcut {
                 let icon = match shortcut.kind {
@@ -258,9 +430,14 @@ impl CursorPopup {
                     ShortcutKind::File => Icon::File,
                     ShortcutKind::Website => Icon::Website,
                 };
-                let x = rect.left + px(6);
-                let y = rect.top + (rect.height() - icon_size) / 2;
-                canvas.icon(icon, x, y, icon_size, palette.muted);
+                let x = rect.left + px(7);
+                let y = rect.top + (rect.height() - shortcut_icon) / 2;
+                let icon_color = if hovered || focused {
+                    palette.text
+                } else {
+                    palette.muted
+                };
+                canvas.icon(icon, x, y, shortcut_icon, icon_color);
             }
         }
     }
@@ -276,7 +453,19 @@ impl CursorPopup {
                 continue;
             };
             let active = self.active_scene_id.as_deref() == Some(scene.id.as_str());
-            let color = if active { palette.accent } else { palette.text };
+            select_font(
+                hdc,
+                if active {
+                    self.fonts.tile_active
+                } else {
+                    self.fonts.tile
+                },
+            );
+            let color = if active {
+                palette.active_text
+            } else {
+                palette.text
+            };
             draw_text(
                 hdc,
                 &scene.name,
@@ -284,7 +473,7 @@ impl CursorPopup {
                     left: rect.left + px(3),
                     right: rect.right - px(3),
                     top: rect.top + px(22),
-                    bottom: rect.top + px(38),
+                    bottom: rect.top + px(39),
                 },
                 DT_CENTER,
                 color,
@@ -298,22 +487,24 @@ impl CursorPopup {
             };
             if let Some(shortcut) = self.shortcuts.get(index) {
                 let name = RectData {
-                    left: rect.left + px(25),
-                    right: rect.right - px(6),
+                    left: rect.left + px(27),
+                    right: rect.right - px(7),
                     ..rect
                 };
                 draw_text(hdc, &shortcut.name, name, DT_LEFT, palette.text);
             } else {
+                let hovered = self.hover == Some(Hit::Settings)
+                    || self.keyboard_focus == Some(Hit::Settings);
                 draw_text(
                     hdc,
                     "ショートカットを追加…",
                     RectData {
-                        left: rect.left + px(6),
-                        right: rect.right - px(6),
+                        left: rect.left + px(7),
+                        right: rect.right - px(7),
                         ..rect
                     },
                     DT_LEFT,
-                    palette.text,
+                    if hovered { palette.text } else { palette.muted },
                 );
             }
         }
@@ -323,15 +514,6 @@ impl CursorPopup {
 
 fn colorref(rgb: u32) -> COLORREF {
     COLORREF((rgb >> 16) | (rgb & 0xff00) | ((rgb & 0xff) << 16))
-}
-
-fn inset(rect: RectData, amount: i32) -> RectData {
-    RectData {
-        left: rect.left + amount,
-        top: rect.top + amount,
-        right: rect.right - amount,
-        bottom: rect.bottom - amount,
-    }
 }
 
 unsafe fn select_font(hdc: HDC, font: HFONT) -> HGDIOBJ {
@@ -359,7 +541,6 @@ unsafe fn draw_text(hdc: HDC, text: &str, rect: RectData, alignment: DRAW_TEXT_F
 
 struct Canvas {
     graphics: *mut GpGraphics,
-    brush: *mut GpSolidFill,
 }
 
 impl Canvas {
@@ -368,58 +549,15 @@ impl Canvas {
         if GdipCreateFromHDC(hdc, &mut graphics) != GpOk {
             return None;
         }
-        let mut brush = null_mut();
-        if GdipCreateSolidFill(0xff000000, &mut brush) != GpOk {
-            let _ = GdipDeleteGraphics(graphics);
-            return None;
-        }
         let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
         let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-        Some(Self { graphics, brush })
-    }
-
-    unsafe fn fill(&self, rect: RectData, radius: i32, rgb: u32) {
-        if rect.width() <= 0 || rect.height() <= 0 {
-            return;
-        }
-        let _ = GdipSetSolidFillColor(self.brush, 0xff000000 | rgb);
-        if radius <= 0 {
-            let _ = GdipFillRectangleI(
-                self.graphics,
-                self.brush.cast(),
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
-            );
-            return;
-        }
-        let mut path = null_mut();
-        if GdipCreatePath(FillModeAlternate, &mut path) != GpOk {
-            return;
-        }
-        let diameter = (radius * 2).min(rect.width()).min(rect.height()) as f32;
-        let left = rect.left as f32;
-        let top = rect.top as f32;
-        let right = rect.right as f32 - diameter;
-        let bottom = rect.bottom as f32 - diameter;
-        for (x, y, start) in [
-            (left, top, 180.0),
-            (right, top, 270.0),
-            (right, bottom, 0.0),
-            (left, bottom, 90.0),
-        ] {
-            let _ = GdipAddPathArc(path, x, y, diameter, diameter, start, 90.0);
-        }
-        let _ = GdipClosePathFigure(path);
-        let _ = GdipFillPath(self.graphics, self.brush.cast(), path);
-        let _ = GdipDeletePath(path);
+        Some(Self { graphics })
     }
 
     unsafe fn icon(&self, icon: Icon, x: i32, y: i32, size: i32, rgb: u32) {
         let scale = size as f32 / 24.0;
         let mut pen = null_mut();
-        if GdipCreatePen1(0xff000000 | rgb, 2.0 * scale, UnitPixel, &mut pen) != GpOk {
+        if GdipCreatePen1(0xff000000 | rgb, 1.9 * scale, UnitPixel, &mut pen) != GpOk {
             return;
         }
         let _ = GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
@@ -485,7 +623,6 @@ impl Canvas {
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
-            let _ = GdipDeleteBrush(self.brush.cast());
             let _ = GdipDeleteGraphics(self.graphics);
         }
     }

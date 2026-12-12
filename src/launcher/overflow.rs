@@ -10,11 +10,12 @@
 
 use crate::config::{RectData, Scene, WindowBinding};
 use crate::launcher::app_icons::LauncherIcons;
-use crate::launcher::input::{SceneWheel, CORNER_RADIUS_DIP};
+use crate::launcher::input::SceneWheel;
 #[cfg(windows)]
 use crate::launcher::layered_frame::LayeredFrame;
 use crate::launcher::paint::{
-    colors, draw_rounded_rect_border_gdiplus, draw_scene_icon, draw_variant_badge,
+    colors, draw_checkmark_gdiplus, draw_rounded_rect_border_gdiplus,
+    draw_rounded_rect_gradient_border, draw_scene_icon, draw_variant_dots_at, fill_rounded_gradient,
     fill_rounded_rect_gdiplus, GdiThemeCache, GdiplusContext,
 };
 use crate::launcher::variant_fan::{
@@ -37,6 +38,7 @@ const TIMER_OVERFLOW_FAN_HOLD: usize = 302;
 const ROW_HEIGHT_DIP: i32 = 34;
 const POPUP_WIDTH_DIP: i32 = 176;
 const POPUP_PAD_DIP: i32 = 5;
+const OVERFLOW_CORNER_RADIUS_DIP: i32 = 10;
 
 fn overflow_content_height(item_count: usize, dpi: u32) -> i32 {
     let rows = i32::try_from(item_count.max(1)).unwrap_or(i32::MAX);
@@ -499,7 +501,7 @@ unsafe extern "system" fn overflow_wndproc(
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, DrawTextW, EndPaint, GetStockObject, IntersectClipRect, InvalidateRect,
         RestoreDC, SaveDC, SelectObject, SetBkMode, SetTextColor, DEFAULT_GUI_FONT,
-        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ,
+        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HGDIOBJ,
         PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::Graphics::GdiPlus::{
@@ -835,24 +837,39 @@ unsafe extern "system" fn overflow_wndproc(
                 let rows = popup.visible_rows();
                 let row_h = popup.row_height();
                 let scale = popup.dpi as f32 / 96.0;
-                let outer_r = (CORNER_RADIUS_DIP as f32 * scale).max(4.0);
-                let row_r = ((CORNER_RADIUS_DIP - 1) as f32 * scale).max(3.5);
+                let outer_r = (OVERFLOW_CORNER_RADIUS_DIP as f32 * scale).max(6.0);
+                let row_r = (7.0 * scale).max(4.5);
                 let stroke = (1.0 * scale).max(1.0);
+                let inset = stroke / 2.0;
 
-                // First pass (GDI+): rounded border, rounded row fills, and antialiased scene icons
+                // First pass (GDI+): obsidian gradient shell, top-lit rim, rounded row fills,
+                // antialiased scene icons, variant dots, and vector checkmark
                 let mut graphics: *mut GpGraphics = std::ptr::null_mut();
                 if GdipCreateFromHDC(mem_dc, &mut graphics) == GpOk && !graphics.is_null() {
                     let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
                     let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
 
-                    draw_rounded_rect_border_gdiplus(
+                    fill_rounded_gradient(
                         graphics,
-                        0.5,
-                        0.5,
-                        (w as f32 - 1.0).max(1.0),
-                        (h as f32 - 1.0).max(1.0),
+                        windows::Win32::Graphics::GdiPlus::RectF {
+                            X: 0.0,
+                            Y: 0.0,
+                            Width: w as f32,
+                            Height: h as f32,
+                        },
                         outer_r,
-                        colors::BORDER_ARGB,
+                        colors::SURFACE_TOP_ARGB,
+                        colors::SURFACE_BOTTOM_ARGB,
+                    );
+                    draw_rounded_rect_gradient_border(
+                        graphics,
+                        inset,
+                        inset,
+                        (w as f32 - stroke).max(1.0),
+                        (h as f32 - stroke).max(1.0),
+                        (outer_r - inset).max(1.0),
+                        colors::RIM_TOP_ARGB,
+                        colors::RIM_BOTTOM_ARGB,
                         stroke,
                     );
 
@@ -873,6 +890,11 @@ unsafe extern "system" fn overflow_wndproc(
                         let row_w = (row_right - row_left).max(1) as f32;
                         let row_hf = (row_h - dip_to_px(2, popup.dpi)).max(1) as f32;
                         let row_y = (top + dip_to_px(1, popup.dpi)) as f32;
+                        let bx = row_left as f32 + inset;
+                        let by = row_y + inset;
+                        let bw = (row_w - stroke).max(1.0);
+                        let bh = (row_hf - stroke).max(1.0);
+                        let inner_r = (row_r - inset).max(1.0);
 
                         let is_active =
                             popup.active_scene_id.as_deref() == Some(scene.id.as_str());
@@ -880,74 +902,81 @@ unsafe extern "system" fn overflow_wndproc(
                         let is_pressed = popup.pressed == Some(idx);
 
                         if is_active {
-                            let fill = if is_pressed {
-                                colors::BTN_ACTIVE_PRESSED_ARGB
+                            let (fill_top, fill_bottom) = if is_pressed {
+                                (
+                                    colors::BTN_ACTIVE_PRESSED_TOP_ARGB,
+                                    colors::BTN_ACTIVE_PRESSED_BOTTOM_ARGB,
+                                )
                             } else {
-                                colors::BTN_ACTIVE_ARGB
+                                (colors::BTN_ACTIVE_TOP_ARGB, colors::BTN_ACTIVE_BOTTOM_ARGB)
                             };
-                            fill_rounded_rect_gdiplus(
+                            fill_rounded_gradient(
                                 graphics,
-                                row_left as f32 + 0.5,
-                                row_y + 0.5,
-                                row_w - 1.0,
-                                row_hf - 1.0,
+                                windows::Win32::Graphics::GdiPlus::RectF {
+                                    X: row_left as f32,
+                                    Y: row_y,
+                                    Width: row_w,
+                                    Height: row_hf,
+                                },
                                 row_r,
-                                fill,
+                                fill_top,
+                                fill_bottom,
                             );
-                            draw_rounded_rect_border_gdiplus(
+                            draw_rounded_rect_gradient_border(
                                 graphics,
-                                row_left as f32 + 0.5,
-                                row_y + 0.5,
-                                row_w - 1.0,
-                                row_hf - 1.0,
-                                row_r,
-                                colors::BTN_ACTIVE_BORDER_ARGB,
+                                bx,
+                                by,
+                                bw,
+                                bh,
+                                inner_r,
+                                colors::BTN_ACTIVE_RIM_TOP_ARGB,
+                                colors::BTN_ACTIVE_RIM_BOTTOM_ARGB,
                                 stroke,
                             );
                         } else if is_pressed {
                             fill_rounded_rect_gdiplus(
                                 graphics,
-                                row_left as f32 + 0.5,
-                                row_y + 0.5,
-                                row_w - 1.0,
-                                row_hf - 1.0,
+                                row_left as f32,
+                                row_y,
+                                row_w,
+                                row_hf,
                                 row_r,
                                 colors::BTN_PRESSED_ARGB,
                             );
                             draw_rounded_rect_border_gdiplus(
                                 graphics,
-                                row_left as f32 + 0.5,
-                                row_y + 0.5,
-                                row_w - 1.0,
-                                row_hf - 1.0,
-                                row_r,
-                                colors::BORDER_ARGB,
+                                bx,
+                                by,
+                                bw,
+                                bh,
+                                inner_r,
+                                colors::BTN_PRESSED_BORDER_ARGB,
                                 stroke,
                             );
                         } else if is_hovered {
                             fill_rounded_rect_gdiplus(
                                 graphics,
-                                row_left as f32 + 0.5,
-                                row_y + 0.5,
-                                row_w - 1.0,
-                                row_hf - 1.0,
+                                row_left as f32,
+                                row_y,
+                                row_w,
+                                row_hf,
                                 row_r,
                                 colors::BTN_HOVER_ARGB,
                             );
                             draw_rounded_rect_border_gdiplus(
                                 graphics,
-                                row_left as f32 + 0.5,
-                                row_y + 0.5,
-                                row_w - 1.0,
-                                row_hf - 1.0,
-                                row_r,
-                                colors::BORDER_ARGB,
+                                bx,
+                                by,
+                                bw,
+                                bh,
+                                inner_r,
+                                colors::BTN_HOVER_BORDER_ARGB,
                                 stroke,
                             );
                         }
 
                         let icon_box = RectData {
-                            left: row_left + dip_to_px(5, popup.dpi),
+                            left: row_left + dip_to_px(7, popup.dpi),
                             top,
                             right: row_left + dip_to_px(29, popup.dpi),
                             bottom: top + row_h,
@@ -962,26 +991,34 @@ unsafe extern "system" fn overflow_wndproc(
                             popup.dpi,
                             popup.app_icons.for_scene(scene),
                         );
+
+                        let row_cy = top as f32 + row_h as f32 / 2.0;
                         if scene.variants.len() > 1 {
-                            let badge_rc = RectData {
-                                left: row_right - dip_to_px(18, popup.dpi),
-                                top,
-                                right: row_right - dip_to_px(2, popup.dpi),
-                                bottom: top + row_h,
-                            };
                             let badge_color = if is_active {
-                                0xDDEAF2FF
+                                0xD8B4D4FF
                             } else {
-                                0xB88C96A8
+                                0xA88E99AD
                             };
-                            draw_variant_badge(graphics, badge_rc, badge_color, popup.dpi);
+                            let right_cx = row_right as f32
+                                - if is_active { 24.0 * scale } else { 10.5 * scale };
+                            draw_variant_dots_at(graphics, right_cx, row_cy, badge_color, popup.dpi);
+                        }
+                        if is_active {
+                            draw_checkmark_gdiplus(
+                                graphics,
+                                row_right as f32 - 12.5 * scale,
+                                row_cy,
+                                4.1 * scale,
+                                (1.65 * scale).max(1.3),
+                                0xFF93C5FD,
+                            );
                         }
                     }
 
                     let _ = GdipDeleteGraphics(graphics);
                 }
 
-                // Second pass (GDI ClearType): scene labels & active checkmark
+                // Second pass (GDI ClearType): scene labels
                 let saved_dc = SaveDC(mem_dc);
                 if saved_dc != 0 {
                     let _ = IntersectClipRect(
@@ -992,21 +1029,26 @@ unsafe extern "system" fn overflow_wndproc(
                     let scene = &popup.scenes[idx];
                     let top = popup.row_view_rect(idx).top;
                     let is_active = popup.active_scene_id.as_deref() == Some(scene.id.as_str());
+                    let has_variants = scene.variants.len() > 1;
                     let text_rgb = if is_active {
                         COLORREF(0x00FF_FFFF)
                     } else {
-                        COLORREF(0x00F7_EFEA) // rgb(234, 239, 247) in BGR
+                        COLORREF(0x00F6_EEE7) // rgb(231, 238, 246) in BGR
                     };
                     let _ = SetTextColor(mem_dc, text_rgb);
 
-                    let right_pad = if is_active || scene.variants.len() > 1 {
+                    let right_pad = if is_active && has_variants {
+                        dip_to_px(34, popup.dpi)
+                    } else if is_active {
                         dip_to_px(24, popup.dpi)
+                    } else if has_variants {
+                        dip_to_px(21, popup.dpi)
                     } else {
-                        dip_to_px(8, popup.dpi)
+                        dip_to_px(10, popup.dpi)
                     };
                     let content_right = viewport.right;
                     let mut text_rc = RECT {
-                        left: viewport.left + dip_to_px(32, popup.dpi),
+                        left: viewport.left + dip_to_px(34, popup.dpi),
                         top,
                         right: content_right - right_pad,
                         bottom: top + row_h,
@@ -1018,23 +1060,6 @@ unsafe extern "system" fn overflow_wndproc(
                         &mut text_rc,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
-
-                    if is_active {
-                        let _ = SetTextColor(mem_dc, COLORREF(0x00FF_D8BD)); // soft accent blue
-                        let mut check_rc = RECT {
-                            left: content_right - dip_to_px(22, popup.dpi),
-                            top,
-                            right: content_right - dip_to_px(8, popup.dpi),
-                            bottom: top + row_h,
-                        };
-                        let mut chk: Vec<u16> = "✓".encode_utf16().collect();
-                        let _ = DrawTextW(
-                            mem_dc,
-                            &mut chk,
-                            &mut check_rc,
-                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                        );
-                    }
                 }
 
                 if saved_dc != 0 {
@@ -1049,7 +1074,11 @@ unsafe extern "system" fn overflow_wndproc(
                         LPARAM(PRF_NONCLIENT as isize),
                     );
                 }
-                let _ = frame.present(hwnd, dip_to_px(CORNER_RADIUS_DIP, popup.dpi), 255);
+                let _ = frame.present(
+                    hwnd,
+                    dip_to_px(OVERFLOW_CORNER_RADIUS_DIP, popup.dpi),
+                    255,
+                );
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
